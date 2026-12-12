@@ -27,6 +27,7 @@ def _install_telegram_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
 
     telegram_ext_module = types.ModuleType("telegram.ext")
     telegram_ext_module.Application = MagicMock
+    telegram_ext_module.ConversationHandler = MagicMock
     telegram_ext_module.CommandHandler = MagicMock
     telegram_ext_module.ContextTypes = SimpleNamespace(DEFAULT_TYPE=object)
     telegram_ext_module.MessageHandler = MagicMock

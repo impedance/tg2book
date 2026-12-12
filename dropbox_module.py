@@ -4,6 +4,8 @@ import subprocess
 import logging
 import requests
 import argparse
+from pathlib import Path
+import sys
 import re
 
 # Configure logging
@@ -13,7 +15,7 @@ def redact_access_token(text):
     """Redacts the access token from the given text."""
     return re.sub(r'"access_token": ".*?"', '"access_token": "..."', text)
 
-def refresh_access_token():
+def refresh_access_token(*, timeout=None):
     """Refreshes the Dropbox access token."""
     url = "https://api.dropbox.com/oauth2/token"
     data = {
@@ -23,7 +25,8 @@ def refresh_access_token():
     app_key = os.getenv("DROPBOX_APP_KEY")
     app_secret = os.getenv("DROPBOX_APP_SECRET")
 
-    response = requests.post(url, data=data, auth=(app_key, app_secret))
+    options = {"timeout": timeout} if timeout is not None else {}
+    response = requests.post(url, data=data, auth=(app_key, app_secret), **options)
     
     if response.status_code == 200:
         access_token = response.json()["access_token"]
@@ -32,8 +35,12 @@ def refresh_access_token():
         logging.error(f"Failed to refresh access token: {response.status_code}")
         return None
 
-def upload_to_dropbox(file_path, custom_filename=None):
+DROPBOX_FOLDER = "/Apps/Dropbox PocketBook/from-bot/"
+
+def upload_to_dropbox(file_path, custom_filename=None, *, confirmed=False):
     """Uploads a file to Dropbox."""
+    if confirmed:
+        return _upload_confirmed(file_path, custom_filename or os.path.basename(file_path))
     try:
         logging.info(f"Начинаем загрузку файла: {file_path}")
         
@@ -57,7 +64,7 @@ def upload_to_dropbox(file_path, custom_filename=None):
 
         # Формируем путь в Dropbox (добавляем имя файла к папке)
         filename = custom_filename if custom_filename else os.path.basename(file_path)
-        dropbox_folder = "/Apps/Dropbox PocketBook/from-bot/"
+        dropbox_folder = DROPBOX_FOLDER
         dropbox_full_path = dropbox_folder + filename
         
         logging.info(f"Локальный файл: {file_path}")
@@ -108,6 +115,25 @@ def upload_to_dropbox(file_path, custom_filename=None):
     except Exception as e:
         logging.error(f"Error uploading to Dropbox: {e}")
         return False
+
+def _upload_confirmed(file_path, filename):
+    """Use the existing loader and require both exit success and upload confirmation."""
+    if not os.path.isfile(file_path):
+        return False
+    try:
+        access_token = refresh_access_token(timeout=5)
+        if not access_token:
+            return False
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).with_name("dropbox-loader.py")),
+             file_path, DROPBOX_FOLDER + filename],
+            env={**os.environ, "TG2BOOK_LOADER_ACCESS_TOKEN": access_token},
+            capture_output=True, timeout=20,
+        )
+        return result.returncode == 0 and "Успешно завершено!".encode() in result.stdout
+    except (OSError, ValueError, KeyError, requests.RequestException, subprocess.TimeoutExpired):
+        return False
+
 
 def manual_upload(file_path):
     """Manually triggers a Dropbox upload and displays logs."""

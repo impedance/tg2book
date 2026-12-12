@@ -1,3 +1,5 @@
+from html import escape
+from uuid import uuid4
 from ebooklib import epub
 import io
 import textwrap
@@ -101,15 +103,15 @@ def _render_text_cover_png(title: str, author: str) -> Optional[bytes]:
     image.save(out, format="PNG", optimize=True)
     return out.getvalue()
 
-def create_epub(title, author, content, output_path):
+def create_epub(title, author, content, output_path, *, identifier=None, eink=False):
     # Create the EPUB book
     book = epub.EpubBook()
-    book.set_identifier("id123456")
+    book.set_identifier(identifier or f"tg2book-{uuid4().hex}")
     book.set_title(title)
     book.set_language("ru")
     book.add_author(author)
 
-    cover_png = _render_text_cover_png(title=title, author=author)
+    cover_png = None if eink else _render_text_cover_png(title=title, author=author)
     if cover_png:
         # Only embed cover metadata (no extra cover page), so we don't add a blank first page.
         book.set_cover("cover.png", cover_png, create_page=False)
@@ -127,17 +129,21 @@ def create_epub(title, author, content, output_path):
     }
     '''
     
+    if eink:
+        style += "pre { white-space: pre-wrap; word-wrap: break-word; }"
+        style += "td, th { word-break: break-word; }"
+
     nav_css = epub.EpubItem(uid="style_nav", file_name="style/nav.css", media_type="text/css", content=style)
 
     # Create main content without any additional formatting
-    main_content = epub.EpubHtml(title=title, file_name='content.xhtml', lang='en')
+    main_content = epub.EpubHtml(title=title, file_name='content.xhtml', lang='ru' if eink else 'en')
     
     # Wrap content in simple HTML without adding links or list formatting
     # Just preserve the exact content formatting
     main_content.content = f'''
     <html>
         <head>
-            <title>{title}</title>
+            <title>{escape(title)}</title>
             <link rel="stylesheet" type="text/css" href="style/nav.css" />
         </head>
         <body>
@@ -152,6 +158,10 @@ def create_epub(title, author, content, output_path):
     # Add default NCX and Nav file
     book.add_item(epub.EpubNcx())
     book.add_item(epub.EpubNav())
+
+    if eink:
+        book.toc = [main_content]
+        main_content.add_item(nav_css)
 
     # Add CSS file
     book.add_item(nav_css)

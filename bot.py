@@ -777,7 +777,9 @@ async def run_bot():
     ))
     application.add_handler(MessageHandler(filters.ALL, converter.handle_message))
 
-    async with application:
+    from publish_http import publication_listener
+
+    async with application, publication_listener():
         await application.initialize()
         await application.start()
         await application.updater.start_polling()
