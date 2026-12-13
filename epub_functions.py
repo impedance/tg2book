@@ -1,42 +1,68 @@
-from ebooklib import epub
-import html
 import io
-import textwrap
+import logging
 import uuid
 from typing import Optional
+
+from ebooklib import epub
+import html
+
+DEJAVU_DIR = "/usr/share/fonts/truetype/dejavu"
 
 
 def _load_font(size: int, bold: bool = False):
     try:
         from PIL import ImageFont
     except ImportError:
+        logging.warning("Pillow is missing — EPUB is built without a cover image")
         return None
 
-    candidates = []
-    if bold:
-        candidates.extend(
-            [
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-            ]
-        )
-    candidates.extend(
-        [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        ]
-    )
-
-    for path in candidates:
-        try:
-            return ImageFont.truetype(path, size=size)
-        except Exception:
-            continue
-
+    filename = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
     try:
-        return ImageFont.load_default()
-    except Exception:
+        return ImageFont.truetype(f"{DEJAVU_DIR}/{filename}", size=size)
+    except OSError:
+        logging.warning("Failed to load %s — EPUB cover font unavailable", filename)
         return None
+
+
+COVER_W, COVER_H = 1200, 1800
+COVER_MARGIN = 96
+
+
+def _cover_title(title: str, limit: int = 120) -> str:
+    title = " ".join((title or "Без названия").split())
+    if len(title) <= limit:
+        return title
+    cut = title[:limit]
+    space = cut.rfind(" ")
+    return (cut[:space] if space > 40 else cut).rstrip(" ,.;:-—") + "…"
+
+
+def _fit_title(draw, title, max_width, max_height, sizes=(150, 132, 116, 100, 88, 78, 68, 60, 54)):
+    """Pick the largest font size whose wrapped title fits the given box."""
+    best = None
+    for size in sizes:
+        font = _load_font(size=size, bold=True)
+        if font is None:
+            return None
+        lines, current = [], ""
+        for word in title.split():
+            trial = f"{current} {word}".strip()
+            if not current or draw.textlength(trial, font=font) <= max_width:
+                current = trial
+            else:
+                lines.append(current)
+                current = word
+        if current:
+            lines.append(current)
+        line_height = int(size * 1.18)
+        fits = (
+            len(lines) * line_height <= max_height
+            and all(draw.textlength(line, font=font) <= max_width for line in lines)
+        )
+        best = (font, lines, line_height)
+        if fits:
+            return best
+    return best
 
 
 def _render_text_cover_png(title: str, author: str) -> Optional[bytes]:
@@ -45,10 +71,9 @@ def _render_text_cover_png(title: str, author: str) -> Optional[bytes]:
     except ImportError:
         return None
 
-    title = (title or "Untitled").strip()
+    title = _cover_title(title)
     author = (author or "").strip()
-
-    width, height = 1600, 2560
+    width, height = COVER_W, COVER_H
     # E-ink grayscale discipline: pure white bg, near-black text, gray accent
     # (PB970: 16 gray levels — blue accent would flatten into meaningless gray).
     background = (255, 255, 255)
@@ -58,48 +83,33 @@ def _render_text_cover_png(title: str, author: str) -> Optional[bytes]:
     image = Image.new("RGB", (width, height), background)
     draw = ImageDraw.Draw(image)
 
-    margin_x = int(width * 0.10)
-    top_y = int(height * 0.18)
+    margin_x = COVER_MARGIN
+    # Accent bar at the very top-left, as the visual anchor of the cover.
+    draw.rectangle((margin_x, COVER_MARGIN, margin_x + 180, COVER_MARGIN + 10), fill=accent)
 
-    # Small accent line
-    draw.rectangle(
-        (margin_x, top_y - 50, margin_x + int(width * 0.22), top_y - 30),
-        fill=accent,
+    fitted = _fit_title(
+        draw, title, width - 2 * margin_x, int(height * 0.58)
     )
-
-    title_font = _load_font(size=110, bold=True)
-    author_font = _load_font(size=56, bold=False)
-    if title_font is None or author_font is None:
+    if fitted is None:
         return None
+    title_font, title_lines, line_height = fitted
 
-    max_chars = 120
-    title_short = title.replace("\n", " ").strip()
-    if len(title_short) > max_chars:
-        title_short = title_short[: max_chars - 1] + "…"
+    y = COVER_MARGIN + 120
+    for line in title_lines:
+        draw.text((margin_x, y), line, font=title_font, fill=text_color)
+        y += line_height
 
-    # Rough wrap: adjust by characters; we avoid font metrics dependencies.
-    wrap_width = 22
-    title_lines = textwrap.wrap(title_short, width=wrap_width)[:8]
-    title_text = "\n".join(title_lines)
-
-    draw.multiline_text(
-        (margin_x, top_y),
-        title_text,
-        fill=text_color,
-        font=title_font,
-        spacing=18,
-    )
+    draw.rectangle((margin_x, y + 40, margin_x + 260, y + 48), fill=accent)
 
     if author:
-        # Place author near bottom
-        author_y = int(height * 0.85)
-        author_text = f"Источник: {author}"
-        draw.text(
-            (margin_x, author_y),
-            author_text,
-            fill=(40, 40, 40),
-            font=author_font,
-        )
+        author_font = _load_font(size=52, bold=False)
+        if author_font is not None:
+            draw.text(
+                (margin_x, height - COVER_MARGIN - 130),
+                f"Источник: {author}",
+                fill=(60, 60, 60),
+                font=author_font,
+            )
 
     out = io.BytesIO()
     image.save(out, format="PNG", optimize=True)

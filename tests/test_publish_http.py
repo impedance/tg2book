@@ -2,6 +2,8 @@ from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
+import socket
+import stat
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -9,6 +11,7 @@ from unittest.mock import patch
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
+from aiohttp import ClientSession, UnixConnector
 from aiohttp.test_utils import TestClient, TestServer
 import pytest
 
@@ -149,16 +152,77 @@ def test_confirmed_loader_exit(monkeypatch, publication, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_listener_disabled_and_public_bind_refused(monkeypatch, publication):
+async def test_listener_disabled_by_default(monkeypatch, publication):
     publish_http, _ = publication
-    monkeypatch.delenv("TG2BOOK_PUBLISH_BIND", raising=False)
+    monkeypatch.delenv("TG2BOOK_PUBLISH_ENABLED", raising=False)
+    monkeypatch.setenv("TG2BOOK_PUBLISH_BIND", "127.0.0.1")
     monkeypatch.setattr(publish_http.web, "AppRunner", lambda *a, **k: pytest.fail("listener started"))
     async with publish_http.publication_listener():
         pass
-    monkeypatch.setenv("TG2BOOK_PUBLISH_BIND", "0.0.0.0")
-    with pytest.raises(ValueError):
-        async with publish_http.publication_listener():
-            pass
+
+
+@pytest.fixture
+def socket_path(monkeypatch, publication, tmp_path):
+    publish_http, _ = publication
+    directory = tmp_path / "socket"
+    directory.mkdir()
+    directory.chmod(0o2750)
+    monkeypatch.setattr(publish_http, "SOCKET_DIR", directory)
+    monkeypatch.setenv("TG2BOOK_PUBLISH_ENABLED", "1")
+    monkeypatch.setenv("TG2BOOK_PUBLISH_TOKEN", TOKEN)
+    return directory / "publish.sock"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["file", "symlink", "active"])
+async def test_listener_refuses_existing_entry(publication, socket_path, kind):
+    publish_http, _ = publication
+    with socket.socket(socket.AF_UNIX) as active:
+        if kind == "file":
+            socket_path.write_text("keep")
+        elif kind == "symlink":
+            socket_path.symlink_to("missing")
+        else:
+            active.bind(str(socket_path))
+            active.listen()
+        original = socket_path.lstat()
+        with pytest.raises((ValueError, RuntimeError)):
+            async with publish_http.publication_listener():
+                pytest.fail("unexpected listener")
+        assert socket_path.lstat().st_ino == original.st_ino
+
+
+@pytest.mark.asyncio
+async def test_listener_reclaims_stale_socket_and_locks_directory(publication, socket_path):
+    publish_http, _ = publication
+    with socket.socket(socket.AF_UNIX) as stale:
+        stale.bind(str(socket_path))
+    async with publish_http.publication_listener():
+        assert stat.S_IMODE(socket_path.stat().st_mode) == 0o660
+        async with ClientSession(connector=UnixConnector(path=str(socket_path))) as client:
+            response = await client.post("http://reader/internal/publish", json=PAYLOAD)
+            assert response.status == 401
+        with pytest.raises(BlockingIOError):
+            async with publish_http.publication_listener():
+                pytest.fail("second producer started")
+    assert not socket_path.exists()
+    async with publish_http.publication_listener():
+        assert socket_path.is_socket()
+    assert not socket_path.exists()
+
+
+def test_cyrillic_cover_loads_system_regular_and_bold(publication):
+    from PIL import Image, ImageFont
+
+    converter = sys.modules["epub_functions"]
+    for bold, style in ((False, "Book"), (True, "Bold")):
+        font = converter._load_font(56, bold=bold)
+        assert isinstance(font, ImageFont.FreeTypeFont)
+        assert font.getname() == ("DejaVu Sans", style)
+        assert Path(font.path).parent == Path(converter.DEJAVU_DIR)
+        assert bytes(font.getmask("Ж")) != bytes(font.getmask("Я"))
+    cover = converter._render_text_cover_png("Проверка кириллической обложки", "История науки")
+    assert Image.open(BytesIO(cover)).size == (1200, 1800)
 
 
 def test_telegram_builder_keeps_live_v3_layout(publication, tmp_path):

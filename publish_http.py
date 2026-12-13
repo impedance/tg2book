@@ -4,12 +4,15 @@ from contextlib import asynccontextmanager
 from hashlib import sha256
 from hmac import compare_digest
 from html import escape
-from ipaddress import ip_address, ip_network
+import errno
+import fcntl
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import socket
+import stat
 from tempfile import TemporaryDirectory
 
 from aiohttp import web
@@ -21,9 +24,8 @@ from dropbox_module import upload_to_dropbox
 from epub_functions import create_epub
 
 MAX_BODY = 256 * 1024
-PRIVATE_NETWORKS = tuple(map(ip_network, (
-    "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1/128",
-)))
+SOCKET_DIR = Path("/run/reader-publish")
+SOCKET_NAME = "publish.sock"
 MARKDOWN = MarkdownIt("commonmark", {"html": False, "maxNesting": 64}).enable("table")
 
 
@@ -118,25 +120,62 @@ def create_app(token):
     return app
 
 
+def remove_stale_socket(directory_fd, path, group):
+    try:
+        existing = os.stat(SOCKET_NAME, dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if (not stat.S_ISSOCK(existing.st_mode) or existing.st_uid != os.geteuid()
+            or existing.st_gid != group):
+        raise ValueError("Unexpected entry at publication socket path")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        probe.setblocking(False)
+        if probe.connect_ex(str(path)) != errno.ECONNREFUSED:
+            raise RuntimeError("Publication socket is active or cannot be checked")
+    os.unlink(SOCKET_NAME, dir_fd=directory_fd)
+
+
 @asynccontextmanager
 async def publication_listener():
-    bind = os.getenv("TG2BOOK_PUBLISH_BIND")
-    if not bind:
+    enabled = os.getenv("TG2BOOK_PUBLISH_ENABLED", "")
+    if not enabled:
         yield
         return
-    address = ip_address(bind)
-    if not any(address in network for network in PRIVATE_NETWORKS):
-        raise ValueError("TG2BOOK_PUBLISH_BIND requires a private IP literal")
+    if enabled != "1":
+        raise ValueError("TG2BOOK_PUBLISH_ENABLED must be 1 when set")
     token = os.getenv("TG2BOOK_PUBLISH_TOKEN", "")
     if not re.fullmatch(r"[A-Za-z0-9._~-]{32,256}", token):
         raise ValueError("TG2BOOK_PUBLISH_TOKEN requires 32–256 bearer characters")
-    port = int(os.getenv("TG2BOOK_PUBLISH_PORT", "8765"))
-    if not 1 <= port <= 65535:
-        raise ValueError("Invalid TG2BOOK_PUBLISH_PORT")
-    runner = web.AppRunner(create_app(token), access_log=None)
-    await runner.setup()
+
+    path = SOCKET_DIR / SOCKET_NAME
+    directory_fd = os.open(SOCKET_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        await web.TCPSite(runner, bind, port).start()
-        yield
+        directory = os.fstat(directory_fd)
+        if directory.st_uid != os.geteuid() or stat.S_IMODE(directory.st_mode) != 0o2750:
+            raise ValueError("Publication directory must be owned by the producer with mode 2750")
+        # A second producer must stop before examining or removing the first one's socket.
+        fcntl.flock(directory_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        remove_stale_socket(directory_fd, path, directory.st_gid)
+
+        runner = web.AppRunner(create_app(token), access_log=None)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(path))
+            owned = os.stat(SOCKET_NAME, dir_fd=directory_fd, follow_symlinks=False)
+            try:
+                os.chmod(SOCKET_NAME, 0o660, dir_fd=directory_fd, follow_symlinks=False)
+                await runner.setup()
+                await web.SockSite(runner, listener).start()
+                yield
+            finally:
+                try:
+                    await runner.cleanup()
+                finally:
+                    try:
+                        current = os.stat(SOCKET_NAME, dir_fd=directory_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        if (current.st_dev, current.st_ino) == (owned.st_dev, owned.st_ino):
+                            os.unlink(SOCKET_NAME, dir_fd=directory_fd)
     finally:
-        await runner.cleanup()
+        os.close(directory_fd)
