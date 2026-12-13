@@ -73,15 +73,18 @@ def main():
     parser = argparse.ArgumentParser(description="Загрузка файла в Dropbox.")
     parser.add_argument("local_path", help="Путь к локальному файлу")
     parser.add_argument("dropbox_path", help="Полный путь в Dropbox")
-    parser.add_argument("--access-token", help="Доступный токен Dropbox", required=True)
+    parser.add_argument("--access-token", help="Доступный токен Dropbox")
     args = parser.parse_args()
+
+    access_token = args.access_token or os.getenv("TG2BOOK_LOADER_ACCESS_TOKEN")
+    if not access_token:
+        parser.error("--access-token is required without TG2BOOK_LOADER_ACCESS_TOKEN")
 
     print(f"[LOADER] Запуск с параметрами:")
     print(f"[LOADER] local_path: {args.local_path}")
     print(f"[LOADER] dropbox_path: {args.dropbox_path}")
-    print(f"[LOADER] access_token: {'***' + args.access_token[-3:] if len(args.access_token) > 3 else '***'}")
 
-    success = upload_file(args.local_path, args.dropbox_path, args.access_token)
+    success = upload_file(args.local_path, args.dropbox_path, access_token)
     if success:
         print(f"[LOADER] Успешно завершено!")
     else:

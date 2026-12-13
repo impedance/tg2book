@@ -1,0 +1,11 @@
+services:
+  tg2book:
+    environment:
+      TG2BOOK_PUBLISH_ENABLED: "1"
+      TG2BOOK_PUBLISH_TOKEN: ${TG2BOOK_PUBLISH_TOKEN:?set the protected server token}
+    volumes:
+      - type: bind
+        source: ${READER_PUBLISH_DIR:?provision a dedicated directory first}
+        target: /run/reader-publish
+        bind:
+          create_host_path: false

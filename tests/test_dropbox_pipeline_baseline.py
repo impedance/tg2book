@@ -1,24 +1,14 @@
 import importlib
-import importlib.util
 import sys
 import types
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-
-
-def _load_module_from_file(module_name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(module_name, str(path))
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
-    sys.modules[module_name] = module
-    return module
 
 
 def _install_telegram_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -27,6 +17,7 @@ def _install_telegram_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
 
     telegram_ext_module = types.ModuleType("telegram.ext")
     telegram_ext_module.Application = MagicMock
+    telegram_ext_module.ConversationHandler = MagicMock
     telegram_ext_module.CommandHandler = MagicMock
     telegram_ext_module.ContextTypes = SimpleNamespace(DEFAULT_TYPE=object)
     telegram_ext_module.MessageHandler = MagicMock
@@ -38,19 +29,13 @@ def _install_telegram_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def loaded_modules(monkeypatch: pytest.MonkeyPatch):
-    # Make sure tests use real ebooklib + real modules from this repository.
-    for name in ("bot", "dropbox_module", "epub_functions", "ebooklib", "ebooklib.epub"):
-        sys.modules.pop(name, None)
-
-    real_ebooklib = pytest.importorskip("ebooklib")
-    monkeypatch.setitem(sys.modules, "ebooklib", real_ebooklib)
     monkeypatch.syspath_prepend(str(REPO_ROOT))
     _install_telegram_stubs(monkeypatch)
-
-    dropbox_module = _load_module_from_file("dropbox_module", REPO_ROOT / "dropbox_module.py")
-    bot_module = importlib.import_module("bot")
-    bot_module = importlib.reload(bot_module)
-    return bot_module, dropbox_module
+    with patch.dict(sys.modules):
+        for name in ("bot", "dropbox_module", "epub_functions", "ebooklib", "ebooklib.epub"):
+            sys.modules.pop(name, None)
+        bot_module = importlib.import_module("bot")
+        yield bot_module, bot_module.dropbox_module
 
 
 def _mock_dropbox_http_success(monkeypatch: pytest.MonkeyPatch, dropbox_module):

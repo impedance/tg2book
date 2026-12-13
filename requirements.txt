@@ -8,6 +8,9 @@ dropbox==11.36.2
 python-dotenv==1.0.0
 Telethon==1.36.0
 
+aiohttp==3.14.4
+markdown-it-py==4.3.0
+
 # Testing dependencies
 pytest==7.4.3
 pytest-asyncio==0.21.1
