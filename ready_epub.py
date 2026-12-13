@@ -13,6 +13,7 @@ from lxml import etree
 from dropbox_module import upload_to_dropbox
 
 MAX_EPUB = 8 * 1024 * 1024
+MAX_PACKAGES = 32
 MIMETYPE = b"application/epub+zip"
 CONTAINER = "{urn:oasis:names:tc:opendocument:xmlns:container}"
 OPF = "{http://www.idpf.org/2007/opf}"
@@ -52,10 +53,12 @@ def validate_epub(data):
             raise ValueError("Invalid EPUB mimetype")
         container = package_xml(archive, "META-INF/container.xml")
         rootfiles = container.findall(f"{CONTAINER}rootfiles/{CONTAINER}rootfile")
-        if container.tag != CONTAINER + "container" or not rootfiles:
-            raise ValueError("Missing EPUB package")
-        for rootfile in rootfiles:
-            package_name = rootfile.get("full-path", "")
+        package_names = [rootfile.get("full-path", "") for rootfile in rootfiles]
+        if (container.tag != CONTAINER + "container"
+                or not 1 <= len(package_names) <= MAX_PACKAGES
+                or len(set(package_names)) != len(package_names)):
+            raise ValueError("Invalid EPUB package list")
+        for package_name in package_names:
             package = package_xml(archive, package_name)
             manifest = package.find(OPF + "manifest")
             spine = package.findall(f"{OPF}spine/{OPF}itemref")

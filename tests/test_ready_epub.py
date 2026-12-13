@@ -15,7 +15,7 @@ import publish_http
 import ready_epub
 
 
-def make_epub(extra_path=None):
+def make_epub(extra_path=None, *, duplicate_package=False):
     stream = BytesIO()
     resources = {
         "chapter.xhtml": ("application/xhtml+xml", b"""<html xmlns="http://www.w3.org/1999/xhtml">
@@ -35,9 +35,11 @@ def make_epub(extra_path=None):
     )
     with ZipFile(stream, "w", ZIP_DEFLATED) as z:
         z.writestr("mimetype", ready_epub.MIMETYPE, compress_type=ZIP_STORED)
+        rootfile = '<rootfile full-path="Book/content.opf" media-type="application/oebps-package+xml"/>'
+        if duplicate_package:
+            rootfile += rootfile
         z.writestr("META-INF/container.xml", f"""<container xmlns="{ready_epub.CONTAINER[1:-1]}">
-            <rootfiles><rootfile full-path="Book/content.opf"
-            media-type="application/oebps-package+xml"/></rootfiles></container>""")
+            <rootfiles>{rootfile}</rootfiles></container>""")
         z.writestr("Book/content.opf", f"""<package xmlns="{ready_epub.OPF[1:-1]}">
             <metadata/><manifest>{manifest}</manifest><spine><itemref idref="item0"/></spine></package>""")
         for name, (_, data) in resources.items():
@@ -85,6 +87,11 @@ async def test_ready_epub_endpoint_preserves_bytes_and_checks_input(monkeypatch)
 def test_refuse_unsafe_entry():
     with pytest.raises(ValueError):
         ready_epub.validate_epub(make_epub("../outside"))
+
+
+def test_refuse_duplicate_packages():
+    with pytest.raises(ValueError, match="Invalid EPUB package list"):
+        ready_epub.validate_epub(make_epub(duplicate_package=True))
 
 
 def test_dropbox_integrity_and_deduplication(monkeypatch):
