@@ -37,10 +37,13 @@ def refresh_access_token(*, timeout=None):
 
 DROPBOX_FOLDER = "/Apps/Dropbox PocketBook/from-bot/"
 
-def upload_to_dropbox(file_path, custom_filename=None, *, confirmed=False):
+def upload_to_dropbox(file_path, custom_filename=None, *, confirmed=False, verified_sha256=None):
     """Uploads a file to Dropbox."""
     if confirmed:
-        return _upload_confirmed(file_path, custom_filename or os.path.basename(file_path))
+        filename = custom_filename or os.path.basename(file_path)
+        if verified_sha256 is None:
+            return _upload_confirmed(file_path, filename)
+        return _upload_confirmed(file_path, filename, verified_sha256=verified_sha256)
     try:
         logging.info(f"Начинаем загрузку файла: {file_path}")
         
@@ -116,7 +119,7 @@ def upload_to_dropbox(file_path, custom_filename=None, *, confirmed=False):
         logging.error(f"Error uploading to Dropbox: {e}")
         return False
 
-def _upload_confirmed(file_path, filename):
+def _upload_confirmed(file_path, filename, *, verified_sha256=None):
     """Use the existing loader and require both exit success and upload confirmation."""
     if not os.path.isfile(file_path):
         return False
@@ -124,9 +127,12 @@ def _upload_confirmed(file_path, filename):
         access_token = refresh_access_token(timeout=5)
         if not access_token:
             return False
+        command = [sys.executable, str(Path(__file__).with_name("dropbox-loader.py")),
+                   file_path, DROPBOX_FOLDER + filename]
+        if verified_sha256 is not None:
+            command.extend(["--verified-sha256", verified_sha256])
         result = subprocess.run(
-            [sys.executable, str(Path(__file__).with_name("dropbox-loader.py")),
-             file_path, DROPBOX_FOLDER + filename],
+            command,
             env={**os.environ, "TG2BOOK_LOADER_ACCESS_TOKEN": access_token},
             capture_output=True, timeout=20,
         )

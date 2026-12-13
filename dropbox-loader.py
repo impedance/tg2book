@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+from hashlib import sha256
+
 import dropbox
 import sys
 import os
@@ -6,7 +8,26 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-def upload_file(local_path, dropbox_path, access_token):
+def upload_verified(dbx, data, path, digest):
+    if sha256(data).hexdigest() != digest:
+        return False
+    block_size = 4 * 1024 * 1024
+    combined = sha256()
+    for offset in range(0, len(data), block_size):
+        combined.update(sha256(data[offset:offset + block_size]).digest())
+    content_hash = combined.hexdigest()
+
+    # Dropbox add mode returns existing metadata for an identical file.
+    metadata = dbx.files_upload(
+        data, path, mode=dropbox.files.WriteMode.add, autorename=False,
+        content_hash=content_hash,
+    )
+    return (isinstance(metadata, dropbox.files.FileMetadata)
+            and metadata.path_lower == path.lower() and metadata.size == len(data)
+            and metadata.content_hash == content_hash)
+
+
+def upload_file(local_path, dropbox_path, access_token, *, verified_sha256=None):
     """
     Загружает файл в ЛЮБУЮ папку Dropbox
     Пример пути: "/Work/Project/docs/file.txt"
@@ -40,6 +61,8 @@ def upload_file(local_path, dropbox_path, access_token):
             file_content = f.read()
             print(f"[LOADER] Файл прочитан, размер: {len(file_content)} байт")
             
+            if verified_sha256 is not None:
+                return upload_verified(dbx, file_content, dropbox_path, verified_sha256)
             result = dbx.files_upload(
                 file_content,
                 dropbox_path,
@@ -74,6 +97,7 @@ def main():
     parser.add_argument("local_path", help="Путь к локальному файлу")
     parser.add_argument("dropbox_path", help="Полный путь в Dropbox")
     parser.add_argument("--access-token", help="Доступный токен Dropbox")
+    parser.add_argument("--verified-sha256")
     args = parser.parse_args()
 
     access_token = args.access_token or os.getenv("TG2BOOK_LOADER_ACCESS_TOKEN")
@@ -84,7 +108,8 @@ def main():
     print(f"[LOADER] local_path: {args.local_path}")
     print(f"[LOADER] dropbox_path: {args.dropbox_path}")
 
-    success = upload_file(args.local_path, args.dropbox_path, access_token)
+    success = upload_file(args.local_path, args.dropbox_path, access_token,
+                          verified_sha256=args.verified_sha256)
     if success:
         print(f"[LOADER] Успешно завершено!")
     else:
