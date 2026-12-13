@@ -715,6 +715,7 @@ class TestTelegramToEpub:
 @patch.dict(os.environ, {'TELEGRAM_BOT_TOKEN': 'test_token'})
 @patch('bot.asyncio.run')
 def test_main_function(mock_asyncio_run):
+    mock_asyncio_run.side_effect = lambda coroutine: coroutine.close()
     """Test main function initialization."""
     from bot import main
     main()
@@ -729,6 +730,7 @@ async def test_run_bot_logic(mock_application):
     from bot import run_bot
     
     mock_app_instance = AsyncMock()
+    mock_app_instance.add_handler = MagicMock()
     mock_app_instance.__aenter__.return_value = mock_app_instance
     mock_app_instance.__aexit__.return_value = None
     mock_application.builder.return_value.token.return_value.build.return_value = mock_app_instance
@@ -751,13 +753,13 @@ async def test_run_bot_logic(mock_application):
     mock_app_instance.updater.start_polling.assert_awaited_once()
 
 
+@pytest.mark.asyncio
 @patch.dict(os.environ, {}, clear=True)
-def test_main_function_no_token():
-    """Test main function without token."""
-    from bot import main
+async def test_run_bot_without_token():
+    """Return early without a Telegram token."""
+    from bot import run_bot
 
-    # Should return early without token
-    result = main()
+    result = await run_bot()
     assert result is None
 
 

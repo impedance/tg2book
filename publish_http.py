@@ -56,16 +56,6 @@ def render_markdown(source):
     soup = BeautifulSoup(markup, "html.parser")
     for image in soup.find_all("img"):
         image.replace_with(f"{image.get('alt', '')} ({image.get('src', '')})")
-    for pre in soup.find_all("pre"):
-        # PB970 ignores CSS borders and backgrounds here. Reuse the v3 attributes.
-        frame = soup.new_tag("table", border="1", cellpadding="6",
-                             cellspacing="0", width="100%")
-        row = soup.new_tag("tr")
-        cell = soup.new_tag("td", bgcolor="#E8E8E8")
-        pre.replace_with(frame)
-        frame.append(row)
-        row.append(cell)
-        cell.append(pre)
     return str(soup)
 
 
@@ -75,7 +65,7 @@ def publish(title, markdown, request_id):
     with TemporaryDirectory(prefix="tg2book-publish-") as directory:
         path = Path(directory) / filename
         create_epub(title, "tg2book", render_markdown(markdown), str(path),
-                    identifier=publication_id, eink=True)
+                    identifier=publication_id, include_cover=False)
         size = path.stat().st_size
         if not upload_to_dropbox(str(path), filename, confirmed=True):
             return 502, {"status": "upload_failed"}

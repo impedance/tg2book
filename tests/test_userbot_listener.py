@@ -34,9 +34,9 @@ def _build_event(
 def test_parse_channel_post_builds_metadata(listener):
     event = _build_event()
 
-    post = listener.parse_channel_post(event)
+    post, reason = listener.parse_channel_post(event)
 
-    assert post is not None
+    assert post is not None, reason
     assert post.text_content == "Текст поста"
     assert post.source_name == "Test Channel"
     assert post.source_identifier == "testchannel"

@@ -1,4 +1,6 @@
 from hashlib import sha256
+from io import BytesIO
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -91,7 +93,9 @@ async def test_publication_epub_repeat_and_http_guards(monkeypatch, publication)
         route = "/internal/publish"
         assert (await client.post(route, json=PAYLOAD)).status == 401
         oversized = dict(PAYLOAD, markdown="я" * publish_http.MAX_BODY)
-        assert (await client.post(route, json=oversized, headers=auth)).status == 413
+        with BytesIO(json.dumps(oversized, ensure_ascii=False).encode()) as body:
+            headers = {**auth, "Content-Type": "application/json"}
+            assert (await client.post(route, data=body, headers=headers)).status == 413
         assert (await client.post(route, json=dict(PAYLOAD, request_id="../a"), headers=auth)).status == 400
         assert not objects
         results = []
@@ -155,3 +159,24 @@ async def test_listener_disabled_and_public_bind_refused(monkeypatch, publicatio
     with pytest.raises(ValueError):
         async with publish_http.publication_listener():
             pass
+
+
+def test_telegram_builder_keeps_live_v3_layout(publication, tmp_path):
+    publish_http, _ = publication
+    path = tmp_path / "telegram.epub"
+    publish_http.create_epub(
+        "Пример", "Автор",
+        "<table><tr><th>Тариф</th></tr><tr><td>12 ₽</td></tr></table>"
+        "<pre><code>count &lt; 12</code></pre>",
+        str(path),
+        source_url="https://example.test/post",
+    )
+    with ZipFile(path) as book:
+        chapter = ET.fromstring(book.read("EPUB/content.xhtml"))
+        tables = chapter.findall(".//{*}table")
+        assert [table.get("border") for table in tables] == ["1", "1"]
+        assert tables[0].find(".//{*}td").text == "12 ₽"
+        assert tables[1].find(".//{*}td").get("bgcolor") == "#E8E8E8"
+        assert tables[1].find(".//{*}code").text == "count < 12"
+        assert chapter.find(".//{*}link").get("href") == "style/nav.css"
+        assert chapter.find(".//{*}a").get("href") == "https://example.test/post"
