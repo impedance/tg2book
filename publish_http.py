@@ -22,6 +22,7 @@ from markdown_it.token import Token
 
 from dropbox_module import upload_to_dropbox
 from epub_functions import create_epub
+from ready_epub import MAX_EPUB, publish_ready_epub
 
 MAX_BODY = 256 * 1024
 SOCKET_DIR = Path("/run/reader-publish")
@@ -83,14 +84,33 @@ def create_app(token):
     lock = asyncio.Lock()
 
     async def handle(request):
+        ready = request.path == "/internal/publish-epub"
         supplied = request.headers.get("Authorization", "").encode(errors="surrogateescape")
         if not compare_digest(supplied, authorization):
             return web.json_response({"status": "unauthorized"}, status=401)
-        if request.content_type != "application/json" or "Content-Encoding" in request.headers:
+        if (request.content_type != ("application/epub+zip" if ready else "application/json")
+                or "Content-Encoding" in request.headers):
             return web.json_response({"status": "unsupported_media_type"}, status=415)
         if lock.locked():
             return web.json_response({"status": "busy"}, status=503)
         async with lock:
+            if ready:
+                length = request.content_length
+                digest = request.headers.get("X-EPUB-SHA256", "")
+                if length is None or length > MAX_EPUB:
+                    return web.json_response({"status": "payload_too_large"}, status=413)
+                if length <= 0 or not re.fullmatch(r"[a-f0-9]{64}", digest):
+                    return web.json_response({"status": "invalid_request"}, status=400)
+                try:
+                    async with asyncio.timeout(5):
+                        data = await request.content.readexactly(length)
+                    status, result = await asyncio.to_thread(publish_ready_epub, data, digest)
+                except (TimeoutError, asyncio.IncompleteReadError):
+                    return web.json_response({"status": "request_timeout"}, status=408)
+                except Exception:
+                    logging.error("Internal ready EPUB publication failed")
+                    status, result = 500, {"status": "publication_failed"}
+                return web.json_response(result, status=status)
             try:
                 async with asyncio.timeout(5):
                     payload = json.loads((await request.read()).decode("utf-8"))
@@ -117,6 +137,7 @@ def create_app(token):
 
     app = web.Application(client_max_size=MAX_BODY, handler_args={"auto_decompress": False})
     app.router.add_post("/internal/publish", handle)
+    app.router.add_post("/internal/publish-epub", handle)
     return app
 
 
