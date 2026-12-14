@@ -244,3 +244,62 @@ def test_telegram_builder_keeps_live_v3_layout(publication, tmp_path):
         assert tables[1].find(".//{*}code").text == "count < 12"
         assert chapter.find(".//{*}link").get("href") == "style/nav.css"
         assert chapter.find(".//{*}a").get("href") == "https://example.test/post"
+def test_markdown_tables_survive_epub(publication, tmp_path):
+    converter, _ = publication
+    source = '''| Name | Amount |
+| :--- | ---: |
+| **Bold** | [link](https://example.test/) | extra |
+| escaped \\| pipe | `code` |
+| empty | |
+
+| A | B | C | D | E |
+|---|---|---|---|---|
+| 1 | 2 | 3 | 4 | 5 |
+
+| A | B | C | D | E | F |
+|---|---|---|---|---|---|
+| alpha | **beta** | gamma | delta | epsilon | [zeta](https://example.test/) |
+
+```
+| code | block |
+| --- | --- |
+```
+'''
+    markup = converter.render_markdown(source)
+    assert '<table>' in markup
+    path = tmp_path / 'tables.epub'
+    converter.create_epub('Таблицы', 'test', markup, str(path), include_cover=False)
+    with ZipFile(path) as book:
+        root = ET.fromstring(book.read('EPUB/content.xhtml'))
+    text = ''.join(root.itertext())
+    for value in ('Bold', 'extra', 'escaped | pipe', 'code', 'alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta'):
+        assert value in text
+    assert len(root.findall('.//{*}table')) == 3  # two data tables and code panel
+    assert root.find('.//{*}strong') is not None
+    assert root.find('.//{*}a[@href="https://example.test/"]') is not None
+    assert root.find('.//{*}pre') is not None
+
+
+def test_table_cells_and_alignment(publication, tmp_path):
+    converter, _ = publication
+    source = ("| A | B |\n| :--- | ---: |\n"
+              "| *first* | `a\\|b` | **extra** |\n"
+              "| empty | |\n\n"
+              "> | X | Y |\n> |---|---|\n> | x | y | surplus |\n")
+    path = tmp_path / 'cells.epub'
+    converter.create_epub('test', 'test', converter.render_markdown(source), str(path), include_cover=False)
+    with ZipFile(path) as book:
+        root = ET.fromstring(book.read('EPUB/content.xhtml'))
+    tables = root.findall('.//{*}table')
+    assert len(tables) == 2
+    for table in tables:
+        assert all(table.get(k) == v for k, v in
+                   [('border', '1'), ('cellpadding', '4'), ('cellspacing', '0'), ('width', '100%')])
+    rows = tables[0].findall('.//{*}tr')
+    assert [len(row) for row in rows] == [2, 3, 2]
+    assert rows[0][0].get('style') == 'text-align:left'
+    assert rows[0][1].get('style') == 'text-align:right'
+    assert rows[1][1].find('{*}code').text == 'a|b'
+    assert rows[1][2].find('{*}strong').text == 'extra'
+    assert ''.join(rows[2][1].itertext()) == ''
+    assert 'surplus' in ''.join(tables[1].itertext())

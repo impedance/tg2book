@@ -19,6 +19,7 @@ from aiohttp import web
 from bs4 import BeautifulSoup
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
+from markdown_it.rules_block.table import table as parse_table, escapedSplit, getLine
 
 from dropbox_module import upload_to_dropbox
 from epub_functions import create_epub
@@ -30,6 +31,46 @@ SOCKET_NAME = "publish.sock"
 MARKDOWN = MarkdownIt("commonmark", {"html": False, "maxNesting": 64}).enable("table")
 
 
+def table_with_extra_cells(state, start, end, silent):
+    first = len(state.tokens)
+    if not parse_table(state, start, end, silent):
+        return False
+    if silent:
+        return True
+    tokens = state.tokens[first:]
+    columns = sum(token.type == "th_open" for token in tokens)
+    additions = []
+    row = None
+    for index, token in enumerate(tokens):
+        if token.type == "tr_open":
+            row = token
+        elif token.type == "tr_close" and row and row.map[0] > start:
+            cells = escapedSplit(getLine(state, row.map[0]).strip())
+            if cells and cells[0] == "":
+                cells.pop(0)
+            if cells and cells[-1] == "":
+                cells.pop()
+            extra = []
+            for value in cells[columns:]:
+                opening = Token("td_open", "td", 1)
+                opening.level = row.level + 1
+                inline = Token("inline", "", 0)
+                inline.level = row.level + 2
+                inline.content = value.strip()
+                inline.children = []
+                closing = Token("td_close", "td", -1)
+                closing.level = row.level + 1
+                extra.extend((opening, inline, closing))
+            if extra:
+                additions.append((first + index, extra))
+    for index, extra in reversed(additions):
+        state.tokens[index:index] = extra
+    return True
+
+
+MARKDOWN.block.ruler.at("table", table_with_extra_cells, {"alt": ["paragraph", "reference"]})
+
+
 def render_markdown(source):
     source = source.replace("\r\n", "\n").replace("\r", "\n")
     tokens = MARKDOWN.parse(source)
@@ -38,24 +79,7 @@ def render_markdown(source):
         for token in tokens
     ):
         return "<pre>" + escape(source) + "</pre>"
-    lines = [line + "\n" for line in source.split("\n")]
-    # Keep every table cell, including surplus cells that Markdown-it discards.
-    # A literal table also keeps its URLs and original column order.
-    rendered_tokens = []
-    table = False
-    for token in tokens:
-        if token.type == "table_open":
-            start, end = token.map
-            rendered_tokens.append(Token(
-                "html_block", "", 0, content="<pre>" + escape("".join(lines[start:end])) + "</pre>",
-            ))
-            table = True
-        elif token.type == "table_close":
-            table = False
-        elif not table:
-            rendered_tokens.append(token)
-
-    markup = MARKDOWN.renderer.render(rendered_tokens, MARKDOWN.options, {})
+    markup = MARKDOWN.renderer.render(tokens, MARKDOWN.options, {})
     soup = BeautifulSoup(markup, "html.parser")
     for image in soup.find_all("img"):
         image.replace_with(f"{image.get('alt', '')} ({image.get('src', '')})")
