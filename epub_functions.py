@@ -1,6 +1,7 @@
 import io
 import logging
 import uuid
+from copy import deepcopy
 from typing import Optional
 
 from ebooklib import epub
@@ -135,13 +136,13 @@ a { color: #000; text-decoration: underline; }
 """
 
 # Tables wider than this are stacked into h4+ul blocks (no horizontal scroll on 825px panel).
-MAX_TABLE_COLS = 3
+MAX_TABLE_COLS = 5
 
 
 def adapt_content_for_eink(content):
     """Per-type branching for the 825px grayscale panel (V1).
 
-    - narrow tables (<=3 cols): kept, styled by EINK_CSS;
+    - narrow tables (<=5 cols): kept, styled by EINK_CSS;
     - wide tables: converted to stacked ``h4`` + ``ul`` blocks;
     - remote <img> (http/https src): replaced with ``[image: URL]`` placeholder
       (no arbitrary URL fetching in V1); local images stay, CSS constrains them.
@@ -186,21 +187,31 @@ def adapt_content_for_eink(content):
                 table["cellspacing"] = "0"
                 table["width"] = "100%"
                 continue
-            header = [c.get_text(strip=True) for c in rows[0].find_all(["th", "td"])]
-            replacement = []
-            for row in rows[1:]:
-                cells = [c.get_text(strip=True) for c in row.find_all(["th", "td"])]
-                if not any(cells):
-                    continue
-                title = cells[0] or "Запись"
-                items = "".join(
-                    f"<li><b>{html.escape(header[i] if i < len(header) else '')}</b>: "
-                    f"{html.escape(val)}</li>"
-                    for i, val in enumerate(cells[1:]) if val
-                )
-                replacement.append(f"<h4>{html.escape(title)}</h4><ul>{items}</ul>")
-            if replacement:
-                table.replace_with(BeautifulSoup("".join(replacement), "lxml"))
+            header = rows[0].find_all(["th", "td"], recursive=False)
+            replacement = soup.new_tag("div")
+            for number, row in enumerate(rows[1:], 1):
+                cells = row.find_all(["th", "td"], recursive=False)
+                title = soup.new_tag("h4")
+                title.string = f"Запись {number}"
+                replacement.append(title)
+                items = soup.new_tag("ul")
+                for i in range(max(len(header), len(cells))):
+                    item = soup.new_tag("li")
+                    label = soup.new_tag("b")
+                    if i < len(header):
+                        for child in header[i].contents:
+                            label.append(deepcopy(child))
+                    else:
+                        label.string = f"Поле {i + 1}"
+                    item.append(label)
+                    item.append(": ")
+                    if i < len(cells):
+                        for child in list(cells[i].contents):
+                            item.append(child.extract())
+                    items.append(item)
+                replacement.append(items)
+            if rows[1:]:
+                table.replace_with(replacement)
         body = soup.find("div")
         return "".join(str(c) for c in body.contents) if body else content
     except Exception:
