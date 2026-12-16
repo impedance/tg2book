@@ -78,14 +78,16 @@ async def test_publication_epub_repeat_and_http_guards(monkeypatch, publication)
             spine = package.findall(".//{*}spine/{*}itemref")
             assert [manifest[item.get("idref")] for item in spine] == ["content.xhtml"]
             chapter = ET.fromstring(book.read("EPUB/content.xhtml"))
-            assert next(chapter.iterfind(".//{*}a")).get("href") == "https://example.test/a?x=1&y=2"
+            assert chapter.find(".//{*}a") is None
             assert chapter.find(".//{*}img") is None
             assert len(chapter.findall(".//{*}li")) == 2
             assert chapter.find(".//{*}table").get("border") == "1"
             assert chapter.find(".//{*}td").get("bgcolor") == "#E8E8E8"
             text = "".join(chapter.itertext())
-            for expected in ("Итог", "124 000 ₽", "до 8 мая", "assert total < 125000",
-                             "Сумма", "Статус", "124000", "готово", "сохранить также"):
+            assert "https://" not in text and "example.test" not in text
+            for expected in ("Итог", "124 000 ₽", "до 8 мая", "Договор",
+                             "assert total < 125000", "Сумма", "Статус",
+                             "124000", "готово", "сохранить также"):
                 assert expected in text
         objects[name] = path.read_bytes()
         return True
@@ -276,7 +278,9 @@ def test_markdown_tables_survive_epub(publication, tmp_path):
         assert value in text
     assert len(root.findall('.//{*}table')) == 3  # two data tables and code panel
     assert root.find('.//{*}strong') is not None
-    assert root.find('.//{*}a[@href="https://example.test/"]') is not None
+    assert root.find('.//{*}a') is None
+    assert 'https://' not in text and 'example.test' not in text
+    assert 'link' in text and 'zeta' in text
     assert root.find('.//{*}pre') is not None
 
 

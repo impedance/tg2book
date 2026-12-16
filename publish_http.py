@@ -16,19 +16,29 @@ import stat
 from tempfile import TemporaryDirectory
 
 from aiohttp import web
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Comment
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
 from markdown_it.rules_block.table import table as parse_table, escapedSplit, getLine
 
 from dropbox_module import upload_to_dropbox
 from epub_functions import create_epub
-from ready_epub import MAX_EPUB, publish_ready_epub
+from offline_content import (
+    OfflineContentError,
+    contains_external_reference,
+    has_substantive_text,
+    strip_external_references,
+)
+from ready_epub import MAX_EPUB, publish_ready_epub, validate_offline_epub
 
 MAX_BODY = 256 * 1024
 SOCKET_DIR = Path("/run/reader-publish")
 SOCKET_NAME = "publish.sock"
 MARKDOWN = MarkdownIt("commonmark", {"html": False, "maxNesting": 64}).enable("table")
+# The fallback keeps deeply nested input as preformatted text instead of
+# emitting unbounded nested HTML. Parse it with a deeper limit only to recover
+# the visible labels/code so external references can be safely removed.
+DEEP_MARKDOWN = MarkdownIt("commonmark", {"html": False, "maxNesting": 256}).enable("table")
 
 
 def table_with_extra_cells(state, start, end, silent):
@@ -71,29 +81,215 @@ def table_with_extra_cells(state, start, end, silent):
 MARKDOWN.block.ruler.at("table", table_with_extra_cells, {"alt": ["paragraph", "reference"]})
 
 
+class _OfflineReport:
+    def __init__(self):
+        self.removed_refs = 0
+        self.removed_links = 0
+        self.removed_images = 0
+        self.external_in_code = False
+
+    @property
+    def removed_any(self):
+        return bool(self.removed_refs or self.removed_links or self.removed_images)
+
+
+def _offline_code_error():
+    return OfflineContentError(
+        "external URL, domain or email in code would be lost offline; "
+        "prepare a faithful offline version and publish it with reader.publish_epub"
+    )
+
+
+def _offline_loss_error():
+    return OfflineContentError(
+        "answer would lose essential content offline after removing external references; "
+        "prepare a faithful offline version and publish it with reader.publish_epub"
+    )
+
+
+def _offline_remaining_error():
+    return OfflineContentError(
+        "answer still contains an external reference after offline preparation; "
+        "prepare a faithful offline version and publish it with reader.publish_epub"
+    )
+
+
+def _text_token(value, prototype=None):
+    token = Token("text", "", 0)
+    token.content = value
+    if prototype is not None:
+        token.level = prototype.level
+    return token
+
+
+def _sanitize_inline_children(children, report):
+    result = []
+    for token in children or ():
+        if token.type in ("link_open", "link_close"):
+            if token.type == "link_open":
+                report.removed_links += 1
+            continue
+        if token.type == "image":
+            report.removed_images += 1
+            alt_tokens = _sanitize_inline_children(token.children, report)
+            if alt_tokens:
+                result.extend(alt_tokens)
+            elif token.content:
+                cleaned, removed = strip_external_references(token.content)
+                report.removed_refs += removed
+                if cleaned:
+                    result.append(_text_token(cleaned, token))
+            continue
+        if token.type == "code_inline":
+            if contains_external_reference(token.content):
+                report.external_in_code = True
+            result.append(token)
+            continue
+        if token.type in ("text", "html_inline"):
+            cleaned, removed = strip_external_references(token.content)
+            report.removed_refs += removed
+            token.content = cleaned
+            if cleaned:
+                result.append(token)
+            continue
+        if token.children:
+            token.children = _sanitize_inline_children(token.children, report)
+        result.append(token)
+    return result
+
+
+def _sanitize_block_tokens(tokens, report):
+    for token in tokens:
+        if token.type == "inline":
+            token.children = _sanitize_inline_children(token.children or [], report)
+        elif token.type in ("fence", "code_block", "code_inline"):
+            if contains_external_reference(token.content):
+                report.external_in_code = True
+        elif token.type == "html_block":
+            cleaned, removed = strip_external_references(token.content)
+            report.removed_refs += removed
+            token.content = cleaned
+        elif token.children:
+            token.children = _sanitize_inline_children(token.children, report)
+
+
+def _tokens_plain_text(tokens):
+    parts = []
+    for token in tokens:
+        if token.type == "inline":
+            parts.append(_inline_plain_text(token.children or []))
+        elif token.type in ("fence", "code_block", "html_block"):
+            parts.append(token.content)
+    return "\n".join(part for part in parts if part)
+
+
+def _inline_plain_text(children):
+    parts = []
+    for token in children:
+        if token.type in ("text", "code_inline", "html_inline"):
+            parts.append(token.content)
+        elif token.type in ("softbreak", "hardbreak"):
+            parts.append("\n")
+        elif token.type == "image":
+            parts.append(token.content or "")
+        elif token.children:
+            parts.append(_inline_plain_text(token.children))
+    return "".join(parts)
+
+
+def _clean_rendered_markup(markup, report):
+    soup = BeautifulSoup(markup, "html.parser")
+    for anchor in list(soup.find_all("a")):
+        report.removed_links += 1
+        anchor.unwrap()
+    for image in list(soup.find_all("img")):
+        report.removed_images += 1
+        cleaned, removed = strip_external_references(image.get("alt", ""))
+        report.removed_refs += removed
+        image.replace_with(cleaned)
+    for node in list(soup.find_all(string=True)):
+        if isinstance(node, Comment):
+            continue
+        parent = node.parent.name if getattr(node, "parent", None) else ""
+        if parent in ("code", "pre"):
+            if contains_external_reference(str(node)):
+                raise _offline_code_error()
+            continue
+        original_text = str(node)
+        cleaned, removed = strip_external_references(original_text)
+        if removed:
+            report.removed_refs += removed
+            node.replace_with(cleaned)
+    if soup.find("a") is not None or soup.find("img") is not None:
+        raise _offline_remaining_error()
+    visible = soup.get_text("")
+    if contains_external_reference(visible):
+        raise _offline_remaining_error()
+    return str(soup)
+
+
+def sanitize_offline_title(title):
+    original = title or ""
+    cleaned, removed = strip_external_references(original)
+    if contains_external_reference(cleaned):
+        raise _offline_remaining_error()
+    if removed and not has_substantive_text(original):
+        raise _offline_loss_error()
+    return cleaned.strip() if removed else original
+
+
 def render_markdown(source):
     source = source.replace("\r\n", "\n").replace("\r", "\n")
     tokens = MARKDOWN.parse(source)
+    original_text = _tokens_plain_text(tokens)
+    report = _OfflineReport()
+    _sanitize_block_tokens(tokens, report)
+    if report.external_in_code:
+        raise _offline_code_error()
+    if report.removed_any and not has_substantive_text(original_text):
+        raise _offline_loss_error()
     if any(
         token.level >= 63 or any(child.level >= 63 for child in token.children or ())
         for token in tokens
     ):
-        return "<pre>" + escape(source) + "</pre>"
+        deep_tokens = DEEP_MARKDOWN.parse(source)
+        deep_original = _tokens_plain_text(deep_tokens)
+        deep_report = _OfflineReport()
+        _sanitize_block_tokens(deep_tokens, deep_report)
+        if deep_report.external_in_code:
+            raise _offline_code_error()
+        text = _tokens_plain_text(deep_tokens)
+        if contains_external_reference(text):
+            raise _offline_remaining_error()
+        if (report.removed_any or deep_report.removed_any) and not has_substantive_text(deep_original):
+            raise _offline_loss_error()
+        if not has_substantive_text(deep_original) and has_substantive_text(source):
+            raise _offline_loss_error()
+        return "<pre>" + escape(text) + "</pre>"
     markup = MARKDOWN.renderer.render(tokens, MARKDOWN.options, {})
-    soup = BeautifulSoup(markup, "html.parser")
-    for image in soup.find_all("img"):
-        image.replace_with(f"{image.get('alt', '')} ({image.get('src', '')})")
-    return str(soup)
+    return _clean_rendered_markup(markup, report)
 
 
 def publish(title, markdown, request_id):
     publication_id = "tg2book-publish-" + sha256(request_id.encode("ascii")).hexdigest()
     filename = publication_id + ".epub"
+    try:
+        safe_title = sanitize_offline_title(title)
+        markup = render_markdown(markdown)
+    except OfflineContentError:
+        return 400, {"status": "offline_content_required"}
     with TemporaryDirectory(prefix="tg2book-publish-") as directory:
         path = Path(directory) / filename
-        create_epub(title, "tg2book", render_markdown(markdown), str(path),
-                    identifier=publication_id, include_cover=False)
-        size = path.stat().st_size
+        create_epub(safe_title, "tg2book", markup, str(path),
+                    identifier=publication_id, include_cover=False,
+                    offline_reader=True)
+        data = path.read_bytes()
+        try:
+            validate_offline_epub(data)
+        except ValueError:
+            logging.error("Generated EPUB failed offline validation")
+            return 500, {"status": "offline_validation_failed"}
+        size = len(data)
         if not upload_to_dropbox(str(path), filename, confirmed=True):
             return 502, {"status": "upload_failed"}
     return 200, {"status": "uploaded", "filename": filename, "bytes": size}

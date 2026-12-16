@@ -139,13 +139,14 @@ a { color: #000; text-decoration: underline; }
 MAX_TABLE_COLS = 5
 
 
-def adapt_content_for_eink(content):
+def adapt_content_for_eink(content, *, offline_reader=False):
     """Per-type branching for the 825px grayscale panel (V1).
 
     - narrow tables (<=5 cols): kept, styled by EINK_CSS;
     - wide tables: converted to stacked ``h4`` + ``ul`` blocks;
-    - remote <img> (http/https src): replaced with ``[image: URL]`` placeholder
-      (no arbitrary URL fetching in V1); local images stay, CSS constrains them.
+    - remote <img> (http/https src): in offline reader publication replaced
+      with meaningful alt text only (no URL); Telegram keeps its existing
+      ``[image: URL]`` placeholder. Local images stay, CSS constrains them.
     Falls back to the original content if parsing fails.
     """
     if not content or ("<table" not in content and "<img" not in content
@@ -162,7 +163,14 @@ def adapt_content_for_eink(content):
         for img in soup.find_all("img"):
             src = (img.get("src") or "").strip()
             if src.startswith("http://") or src.startswith("https://"):
-                img.replace_with(f"[image: {src}]")
+                if not offline_reader:
+                    img.replace_with(f"[image: {src}]")
+                    continue
+                alt = img.get("alt") or ""
+                if alt.strip():
+                    img.replace_with(alt)
+                else:
+                    img.decompose()
         for pre in soup.find_all("pre"):
             # Code panel as a bordered single-cell table: CSS background
             # on <pre> is ignored by the reader, so the gray fill goes in
@@ -219,7 +227,7 @@ def adapt_content_for_eink(content):
 
 
 def create_epub(title, author, content, output_path, source_url=None, *,
-                identifier=None, include_cover=True):
+                identifier=None, include_cover=True, offline_reader=False):
     # Create the EPUB book
     book = epub.EpubBook()
     # Stable unique identifier per book (was a constant "id123456" shared by all books).
@@ -239,7 +247,7 @@ def create_epub(title, author, content, output_path, source_url=None, *,
     main_content = epub.EpubHtml(title=title, file_name='content.xhtml', lang='ru')
 
     safe_title = html.escape(title or "Untitled")
-    body_html = adapt_content_for_eink(content or "")
+    body_html = adapt_content_for_eink(content or "", offline_reader=offline_reader)
     source_section = ""
     if source_url:
         source_section = f"<section><h2>Источник</h2><p><a href=\"{html.escape(source_url, quote=True)}\">{html.escape(source_url)}</a></p></section>"
