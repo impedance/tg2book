@@ -161,11 +161,7 @@ def _sanitize_inline_children(children, report):
 def _sanitize_block_tokens(tokens, report):
     for token in tokens:
         if token.type == "inline":
-            before = (report.removed_refs, report.removed_links, report.removed_images)
             token.children = _sanitize_inline_children(token.children or [], report)
-            after = (report.removed_refs, report.removed_links, report.removed_images)
-            if after != before and not has_substantive_text(_inline_plain_text(token.children)):
-                raise _offline_loss_error()
         elif token.type in ("fence", "code_block", "code_inline"):
             if contains_external_reference(token.content):
                 report.external_in_code = True
@@ -219,7 +215,8 @@ def _clean_rendered_markup(markup, report):
             if contains_external_reference(str(node)):
                 raise _offline_code_error()
             continue
-        cleaned, removed = strip_external_references(str(node))
+        original_text = str(node)
+        cleaned, removed = strip_external_references(original_text)
         if removed:
             report.removed_refs += removed
             node.replace_with(cleaned)
@@ -228,32 +225,35 @@ def _clean_rendered_markup(markup, report):
     visible = soup.get_text("")
     if contains_external_reference(visible):
         raise _offline_remaining_error()
-    if report.removed_any and not has_substantive_text(visible):
-        raise _offline_loss_error()
     return str(soup)
 
 
 def sanitize_offline_title(title):
-    cleaned, removed = strip_external_references(title or "")
+    original = title or ""
+    cleaned, removed = strip_external_references(original)
     if contains_external_reference(cleaned):
         raise _offline_remaining_error()
-    if removed and not has_substantive_text(cleaned):
+    if removed and not has_substantive_text(original):
         raise _offline_loss_error()
-    return cleaned.strip() if removed else (title or "")
+    return cleaned.strip() if removed else original
 
 
 def render_markdown(source):
     source = source.replace("\r\n", "\n").replace("\r", "\n")
     tokens = MARKDOWN.parse(source)
+    original_text = _tokens_plain_text(tokens)
     report = _OfflineReport()
     _sanitize_block_tokens(tokens, report)
     if report.external_in_code:
         raise _offline_code_error()
+    if report.removed_any and not has_substantive_text(original_text):
+        raise _offline_loss_error()
     if any(
         token.level >= 63 or any(child.level >= 63 for child in token.children or ())
         for token in tokens
     ):
         deep_tokens = DEEP_MARKDOWN.parse(source)
+        deep_original = _tokens_plain_text(deep_tokens)
         deep_report = _OfflineReport()
         _sanitize_block_tokens(deep_tokens, deep_report)
         if deep_report.external_in_code:
@@ -261,9 +261,9 @@ def render_markdown(source):
         text = _tokens_plain_text(deep_tokens)
         if contains_external_reference(text):
             raise _offline_remaining_error()
-        if (report.removed_any or deep_report.removed_any) and not has_substantive_text(text):
+        if (report.removed_any or deep_report.removed_any) and not has_substantive_text(deep_original):
             raise _offline_loss_error()
-        if not has_substantive_text(text) and has_substantive_text(source):
+        if not has_substantive_text(deep_original) and has_substantive_text(source):
             raise _offline_loss_error()
         return "<pre>" + escape(text) + "</pre>"
     markup = MARKDOWN.renderer.render(tokens, MARKDOWN.options, {})
@@ -281,7 +281,8 @@ def publish(title, markdown, request_id):
     with TemporaryDirectory(prefix="tg2book-publish-") as directory:
         path = Path(directory) / filename
         create_epub(safe_title, "tg2book", markup, str(path),
-                    identifier=publication_id, include_cover=False)
+                    identifier=publication_id, include_cover=False,
+                    offline_reader=True)
         data = path.read_bytes()
         try:
             validate_offline_epub(data)

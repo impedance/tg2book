@@ -119,6 +119,10 @@ _REFERENCE_ATTRS = {
     "background", "longdesc", "srcset", "imagesrcset", "manifest",
 }
 _VISIBLE_ATTRS = {"alt", "title", "aria-label", "placeholder"}
+_SVG_URL_ATTRS = {
+    "fill", "stroke", "filter", "clip-path", "mask", "cursor",
+    "marker-start", "marker-mid", "marker-end", "color-profile",
+}
 
 
 def _local_name(tag):
@@ -175,6 +179,45 @@ def _srcset_references(value):
     return references
 
 
+def _read_css_escape(css, index):
+    if index + 1 >= len(css):
+        raise ValueError("Invalid EPUB CSS escape")
+    nxt = css[index + 1]
+    if nxt in "\r\n\f":
+        raise ValueError("Invalid EPUB CSS escape")
+    hex_digits = ""
+    probe = index + 1
+    while probe < len(css) and probe < index + 7 and css[probe] in "0123456789abcdefABCDEF":
+        hex_digits += css[probe]
+        probe += 1
+    if hex_digits:
+        index = probe
+        if index < len(css) and css[index].isspace():
+            index += 1
+        try:
+            return chr(int(hex_digits, 16)), index
+        except ValueError:
+            return nxt, index
+    return nxt, index + 2
+
+
+def _read_css_name(css, index):
+    out = []
+    length = len(css)
+    while index < length:
+        char = css[index]
+        if char == "\\" and index + 1 < length:
+            decoded, index = _read_css_escape(css, index)
+            out.append(decoded)
+            continue
+        if char.isalnum() or char in "_-":
+            out.append(char)
+            index += 1
+            continue
+        break
+    return "".join(out), index
+
+
 def _read_css_string(css, index):
     quote = css[index]
     index += 1
@@ -188,22 +231,8 @@ def _read_css_string(css, index):
                 if nxt == "\r" and index < len(css) and css[index] == "\n":
                     index += 1
                 continue
-            hex_digits = ""
-            probe = index + 1
-            while probe < len(css) and probe < index + 7 and css[probe] in "0123456789abcdefABCDEF":
-                hex_digits += css[probe]
-                probe += 1
-            if hex_digits:
-                try:
-                    out.append(chr(int(hex_digits, 16)))
-                except ValueError:
-                    out.append(nxt)
-                index = probe
-                if index < len(css) and css[index].isspace():
-                    index += 1
-            else:
-                out.append(nxt)
-                index += 2
+            decoded, index = _read_css_escape(css, index)
+            out.append(decoded)
             continue
         if char == quote:
             return "".join(out), index + 1
@@ -233,17 +262,12 @@ def _css_tokens(css):
             yield ("string", value)
             continue
         if char == "@":
-            probe = index + 1
-            while probe < length and (css[probe].isalnum() or css[probe] in "_-"):
-                probe += 1
-            yield ("at", css[index + 1:probe].lower())
+            name, probe = _read_css_name(css, index + 1)
+            yield ("at", name.lower())
             index = probe
             continue
-        if char.isalpha() or char in "_-":
-            probe = index + 1
-            while probe < length and (css[probe].isalnum() or css[probe] in "_-"):
-                probe += 1
-            ident = css[index:probe]
+        if char.isalpha() or char in "_-" or char == "\\":
+            ident, probe = _read_css_name(css, index)
             if ident.lower() == "url":
                 cursor = probe
                 while cursor < length and css[cursor].isspace():
@@ -264,8 +288,8 @@ def _css_tokens(css):
                         while cursor < length:
                             current = css[cursor]
                             if current == "\\" and cursor + 1 < length:
-                                buf.append(css[cursor + 1])
-                                cursor += 2
+                                decoded, cursor = _read_css_escape(css, cursor)
+                                buf.append(decoded)
                                 continue
                             if current == ")":
                                 break
@@ -346,12 +370,31 @@ def _collect_visible_text(element, skip_tags):
     return "".join(parts)
 
 
-def _check_xhtml(root, member, names):
+def _check_active_content(element, member):
+    local = _local_name(element.tag)
+    if local == "script":
+        raise ValueError(f"Active script in EPUB reading content in {member}")
+    for attr in element.attrib:
+        if isinstance(attr, str) and _local_name(attr).startswith("on"):
+            raise ValueError(f"Active event handler in EPUB reading content in {member}")
+
+
+def _has_anchor_reference(element):
+    return any(
+        isinstance(attr, str) and _local_name(attr) == "href" and value.strip()
+        for attr, value in element.attrib.items()
+    )
+
+
+def _check_xhtml(root, member, names, *, allow_navigation=False):
     for element in root.iter():
         if not isinstance(element.tag, str):
             continue
+        _check_active_content(element, member)
         _check_element_references(element, member, names, "reading content")
         local = _local_name(element.tag)
+        if local == "a" and not allow_navigation and _has_anchor_reference(element):
+            raise ValueError(f"Navigation link in EPUB reading content in {member}")
         if local == "style":
             _check_css_text("".join(element.itertext()), member, names)
         if local == "meta":
@@ -386,9 +429,19 @@ def _check_svg(root, member, names):
     for element in root.iter():
         if not isinstance(element.tag, str):
             continue
+        _check_active_content(element, member)
         _check_element_references(element, member, names, "SVG")
-        if _local_name(element.tag) == "style":
+        local = _local_name(element.tag)
+        if local == "a" and _has_anchor_reference(element):
+            raise ValueError(f"Navigation link in EPUB reading content in {member}")
+        if local == "style":
             _check_css_text("".join(element.itertext()), member, names)
+        for attr, value in element.attrib.items():
+            if not isinstance(attr, str):
+                continue
+            name = _local_name(attr)
+            if name in _SVG_URL_ATTRS:
+                _check_css_text(value, member, names)
     visible = _collect_visible_text(
         root, {"title", "desc", "metadata", "style", "script"}
     )
@@ -426,20 +479,28 @@ def validate_offline_epub(data):
                     f"{CONTAINER}rootfiles/{CONTAINER}rootfile"
                 )
             ]
+            nav_paths = set()
             for package_name in package_names:
                 package = package_xml(archive, package_name)
                 manifest = package.find(OPF + "manifest")
                 if manifest is None:
                     raise ValueError("Invalid EPUB package")
                 for item in manifest.findall(OPF + "item"):
-                    _check_epub_reference(
-                        item.get("href", ""), package_name, names, "manifest"
-                    )
+                    href = item.get("href", "")
+                    _check_epub_reference(href, package_name, names, "manifest")
+                    url = urlsplit(href)
+                    if not (url.scheme or url.netloc) and "nav" in (
+                        item.get("properties", "").split()
+                    ):
+                        nav_paths.add(posixpath.normpath(posixpath.join(
+                            posixpath.dirname(package_name), unquote(url.path),
+                        )))
             for name in sorted(names):
                 lower = name.lower()
                 if lower.endswith((".xhtml", ".html", ".htm")):
                     _check_xhtml(
-                        _parse_offline_xml(archive.read(name), name), name, names
+                        _parse_offline_xml(archive.read(name), name), name, names,
+                        allow_navigation=name in nav_paths,
                     )
                 elif lower.endswith(".svg"):
                     _check_svg(

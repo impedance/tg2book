@@ -27,7 +27,7 @@ _BLOCKED_EXTENSIONS = {
     "xz", "7z", "rar", "jar", "bin", "exe", "dll", "so", "dmg", "iso", "img",
     "ttf", "otf", "woff", "woff2", "eot", "db", "sqlite", "sqlite3", "wasm",
     "map", "ncx", "opf", "properties", "service", "gitignore", "dockerignore",
-    "asc", "sig", "sha", "sha256", "sum", "listing", "in", "out", "orig", "rej",
+    "asc", "sig", "sha", "sha256", "sum", "listing", "out", "orig", "rej",
 }
 
 _KNOWN_TLDS = {
@@ -134,8 +134,21 @@ def contains_external_reference(text):
     return bool(external_reference_spans(text))
 
 
+def _defang_reference(value):
+    """Keep a reference readable but unclickable/unambiguous as plain text."""
+    marker = "\x00"
+    value = value.replace("://", marker)
+    value = value.replace(":", "[:]").replace(".", "[.]").replace("@", "[@]")
+    return value.replace(marker, "[://]")
+
+
 def strip_external_references(text):
-    """Remove external web/email references from text; return (value, count)."""
+    """Defang external web/email references instead of deleting them.
+
+    Returns (value, count). Product names such as ASP.NET or Sentry.io and
+    address-dependent prose keep their literal notation in a non-clickable
+    form, so offline output never silently drops meaningful identifiers.
+    """
     if not text:
         return text, 0
     spans = external_reference_spans(text)
@@ -143,21 +156,34 @@ def strip_external_references(text):
         return text, 0
     parts = []
     position = 0
-    removed = 0
+    changed = 0
+    for start, end in spans:
+        if start < position:
+            continue
+        parts.append(text[position:start])
+        parts.append(_defang_reference(text[start:end]))
+        position = end
+        changed += 1
+    parts.append(text[position:])
+    return "".join(parts), changed
+
+
+def _without_reference_spans(text):
+    spans = external_reference_spans(text)
+    if not spans:
+        return text
+    parts = []
+    position = 0
     for start, end in spans:
         if start < position:
             continue
         parts.append(text[position:start])
         position = end
-        removed += 1
     parts.append(text[position:])
-    cleaned = "".join(parts)
-    if removed:
-        cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
-        cleaned = re.sub(r"[ \t]+([.,;:!?])", r"\1", cleaned)
-    return cleaned, removed
+    return "".join(parts)
 
 
 def has_substantive_text(text):
-    """Whether text still carries letters or digits after offline removal."""
-    return any(character.isalnum() for character in html.unescape(text or ""))
+    """Whether text carries letters or digits outside external references."""
+    cleaned = _without_reference_spans(html.unescape(text or ""))
+    return any(character.isalnum() for character in cleaned)

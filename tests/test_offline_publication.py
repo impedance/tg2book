@@ -42,7 +42,7 @@ def build_epub(
 <table><tr><th>Компания</th><th>Выручка</th><th>Долг</th><th>Статус</th><th>Шорт-лист</th></tr>
 <tr><td>Альфа</td><td>124 000 ₽</td><td>0.5</td><td>проверена</td><td>да</td></tr></table>
 <img src="chart.svg" alt="Схема сравнения"/>
-<a href="#top">К началу</a>"""
+<span>К началу</span>"""
     nav = nav or """<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
 <head><title>Содержание</title><link rel="stylesheet" href="style.css"/></head>
 <body><nav epub:type="toc"><ol><li><a href="chapter.xhtml#top">Отчёт</a></li></ol></nav></body></html>"""
@@ -277,12 +277,60 @@ def test_remote_image_adaptation_keeps_alt_without_url(publication):
     converter = sys.modules["epub_functions"]
     markup = converter.adapt_content_for_eink(
         '<p>Текст <img src="https://example.test/remote.png" alt="Схема сравнения"/>'
-        '<img src="https://example.test/empty.png"/></p>'
+        '<img src="https://example.test/empty.png"/></p>',
+        offline_reader=True,
     )
     assert "Схема сравнения" in markup
     assert "example.test" not in markup
     assert "[image:" not in markup
     assert "<img" not in markup
+
+
+def test_telegram_remote_image_placeholder_is_unchanged(publication):
+    converter = sys.modules["epub_functions"]
+    markup = converter.adapt_content_for_eink(
+        '<p>Текст <img src="https://example.test/remote.png" alt="Схема"/>'
+        '<img src="https://example.test/empty.png"/></p>'
+    )
+    assert "[image: https://example.test/remote.png]" in markup
+    assert "[image: https://example.test/empty.png]" in markup
+    assert "<img" not in markup
+
+
+def test_essential_product_identifiers_survive_in_final_epub(monkeypatch, publication):
+    publish_http, _ = publication
+    uploads = []
+    monkeypatch.setattr(
+        publish_http, "upload_to_dropbox",
+        lambda path, name, *, confirmed: uploads.append((name, Path(path).read_bytes())) or True,
+    )
+    markdown = """# ASP.NET и Sentry.io
+
+Сравним ASP.NET и Java. Сервис Sentry.io показывает ошибки.
+Система работает на example.com, сбой только там.
+
+| Продукт | Домен |
+| --- | --- |
+| ASP.NET | example.com |
+"""
+    status, body = publish_http.publish("Отчёт ASP.NET", markdown, "identifiers-001")
+    assert status == 200 and body["status"] == "uploaded"
+    data = uploads[0][1]
+    import ready_epub
+
+    ready_epub.validate_offline_epub(data)
+    with ZipFile(BytesIO(data)) as book:
+        raw = book.read("EPUB/content.xhtml").decode()
+        chapter = ET.fromstring(book.read("EPUB/content.xhtml"))
+        text = "".join(chapter.itertext())
+        for expected in ("ASP[.]NET", "Sentry[.]io", "example[.]com"):
+            assert expected in raw and expected in text
+        for forbidden in ("ASP.NET", "Sentry.io", "example.com", "https://", "http://"):
+            assert forbidden not in text
+        heading = chapter.find(".//{*}h1")
+        assert heading is not None and "ASP[.]NET" in "".join(heading.itertext())
+        table = chapter.find(".//{*}table")
+        assert table is not None and "example[.]com" in "".join(table.itertext())
 
 
 def test_publish_final_artifact_check_blocks_upload(monkeypatch, publication):
@@ -350,7 +398,20 @@ def test_ready_offline_preflight_rejects_external_content(monkeypatch, tmp_path,
         "svg text": build_epub(svg='<svg xmlns="http://www.w3.org/2000/svg"><text>bad.example.test</text></svg>'),
         "css import url": build_epub(css='@import url(https://bad.example.test/a.css); body { color: #000; }'),
         "css import string": build_epub(css='@import "https://bad.example.test/a.css"; body { color: #000; }'),
+        "css escaped import": build_epub(css='@\\69mport "https://bad.example.test/a.css"; body { color: #000; }'),
         "css resource": build_epub(css='body { background: url(https://bad.example.test/bg.png); }'),
+        "svg presentation url": build_epub(svg='<svg xmlns="http://www.w3.org/2000/svg"><rect fill="url(https://bad.example.test/paint.svg#g)"/></svg>'),
+        "domain with in tld": build_epub(chapter_body="<p>Домен example.in</p>"),
+        "local script": build_epub(
+            chapter_body='<script src="app.js"></script><p>Текст</p>',
+            extra_resources={"app.js": "fetch('https://bad.example.test/x')"},
+            manifest_extra='<item id="script" href="app.js" media-type="application/javascript"/>',
+        ),
+        "inline script": build_epub(chapter_body='<script>fetch("https://bad.example.test/x")</script><p>Текст</p>'),
+        "event handler": build_epub(chapter_body='<p onclick="alert(1)">Текст</p>'),
+        "chapter fragment anchor": build_epub(chapter_body='<p><a href="#note">Сноска</a></p>'),
+        "chapter local link": build_epub(chapter_body='<p><a href="chapter.xhtml#top">К началу</a></p>'),
+        "svg anchor": build_epub(svg='<svg xmlns="http://www.w3.org/2000/svg"><a href="#note"><text>Ссылка</text></a></svg>'),
         "manifest external": build_epub(manifest_extra='<item id="remote" href="https://bad.example.test/x" media-type="text/html"/>'),
         "missing local asset": build_epub(chapter_body='<p><img src="missing.svg" alt="Схема"/></p>'),
         "malformed xhtml": build_epub(chapter_body="<p>незакрытый"),
