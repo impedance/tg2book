@@ -7,6 +7,8 @@ from typing import Optional
 from ebooklib import epub
 import html
 
+from offline_content import strip_external_references
+
 DEJAVU_DIR = "/usr/share/fonts/truetype/dejavu"
 
 
@@ -144,8 +146,9 @@ def adapt_content_for_eink(content):
 
     - narrow tables (<=5 cols): kept, styled by EINK_CSS;
     - wide tables: converted to stacked ``h4`` + ``ul`` blocks;
-    - remote <img> (http/https src): replaced with ``[image: URL]`` placeholder
-      (no arbitrary URL fetching in V1); local images stay, CSS constrains them.
+    - remote <img> (http/https src): replaced with its meaningful alt text
+      only, without exposing or fetching the URL; local images stay, CSS
+      constrains them.
     Falls back to the original content if parsing fails.
     """
     if not content or ("<table" not in content and "<img" not in content
@@ -162,7 +165,11 @@ def adapt_content_for_eink(content):
         for img in soup.find_all("img"):
             src = (img.get("src") or "").strip()
             if src.startswith("http://") or src.startswith("https://"):
-                img.replace_with(f"[image: {src}]")
+                alt, _ = strip_external_references(img.get("alt") or "")
+                if alt.strip():
+                    img.replace_with(alt)
+                else:
+                    img.decompose()
         for pre in soup.find_all("pre"):
             # Code panel as a bordered single-cell table: CSS background
             # on <pre> is ignored by the reader, so the gray fill goes in
