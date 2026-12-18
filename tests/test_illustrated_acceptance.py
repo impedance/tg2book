@@ -159,3 +159,60 @@ async def test_B08_one_checked_upload_rejects_bad_content_and_preserves_receipt(
     name, data = calls[0]
     assert receipt == {"status": "uploaded", "filename": name,
                        "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+
+@pytest.mark.asyncio
+async def test_B08_uncertain_upload_returns_identity_and_never_retries(monkeypatch):
+    from unittest.mock import AsyncMock
+    from aiohttp.test_utils import make_mocked_request
+    from publish_http import create_app
+    import ready_epub
+
+    calls = []
+
+    def upload(path, name, *, confirmed, verified_sha256):
+        calls.append((name, verified_sha256))
+        return False
+
+    monkeypatch.setattr(ready_epub, "upload_to_dropbox", upload)
+    app = create_app("local-test")
+    request = make_mocked_request(
+        "POST", "/internal/publish-illustrated", app=app,
+        headers={"Authorization": "Bearer local-test", "Content-Type": "application/json"},
+    )
+    match = await app.router.resolve(request)
+    request.read = AsyncMock(return_value=json.dumps(article()).encode())
+    response = await match.handler(request)
+    receipt = json.loads(response.body)
+    assert response.status == 502 and receipt["status"] == "upload_unconfirmed"
+    assert calls == [(receipt["filename"], receipt["sha256"])]
+
+
+def test_B03_separate_metric_scales_preserve_real_zero(tmp_path):
+    spec = article()
+    first = spec["figures"][0]
+    second = copy.deepcopy(first)
+    second.update(id="cost", unit="руб", denominator=100)
+    second["values"][0]["value"] = 100
+    second["values"][1]["value"] = 0
+    spec["figures"].append(second)
+    spec["markdown"] += "\n\n{{figure:cost}}"
+    result, receipt, book = run(tmp_path, spec)
+    assert result.returncode == 0, receipt
+    with zipfile.ZipFile(book) as archive:
+        time_svg = etree.fromstring(archive.read("EPUB/fig-bar.svg"))
+        cost_svg = etree.fromstring(archive.read("EPUB/fig-cost.svg"))
+    assert "0–24 ч" in " ".join(time_svg.itertext())
+    assert "0–100 руб" in " ".join(cost_svg.itertext()) and "0 руб" in " ".join(cost_svg.itertext())
+    widths = [float(x.get("width")) for x in cost_svg.iter(SVG + "rect") if x.get("class") == "bar"]
+    assert widths[0] > 0 and widths[1] == 0
+
+
+def test_B04_dense_plate_fails_without_writing_epub(tmp_path):
+    spec = article()
+    card = spec["figures"][-1]
+    card["pairs"] = [{"left": "Широкая длинная фраза " * 5 + "шаг",
+                      "right": "Ещё одна длинная фраза " * 5 + "шаг"} for _ in range(6)]
+    result, receipt, path = run(tmp_path, spec)
+    assert result.returncode == 2 and receipt["status"] == "layout_failed"
+    assert not path.exists()
