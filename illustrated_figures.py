@@ -144,7 +144,96 @@ def bars(spec):
     return canvas.finish(y + 16)
 
 
-RENDERERS = {"bars": bars}
+def lines(spec):
+    fields(spec, COMMON | {"x_label", "y_label", "unit", "denominator", "period", "x", "series"})
+    x_label, y_label, unit, period = (label(spec[key], 42) for key in
+                                    ("x_label", "y_label", "unit", "period"))
+    maximum = number(spec["denominator"], 1e-9, 1e12)
+    xs = [label(x, 32) for x in sequence(spec["x"], 2, 6)]
+    require(len(set(xs)) == len(xs))
+    source = sequence(spec["series"], 1, 2)
+    plot = Canvas()
+    top = plot.text(f"{y_label}: 0–{exact(maximum)} {unit} · {period}", 32, 24, 736) + 32
+    base = top + 245
+    plot.items.append(f'<path d="M75 {top}V{base}H745" fill="none" stroke="#333" stroke-width="2"/>')
+    column = [100 + 630 * j / (len(xs) - 1) for j in range(len(xs))]
+    series = []
+    for index, row in enumerate(source):
+        fields(row, {"label", "values"})
+        name = label(row["label"], 60)
+        require(not any(previous == name for previous, _ in series))
+        ys = [number(n, 0, maximum) for n in sequence(row["values"], len(xs), len(xs))]
+        series.append((name, ys))
+        points = [(x, base - 245 * n / maximum) for x, n in zip(column, ys)]
+        positions = " ".join(f"{x:.3f},{y:.3f}" for x, y in points)
+        line_style = 'stroke-dasharray="14 9"' if index else ""
+        plot.items.append(
+            f'<polyline points="{positions}" fill="none" stroke="#222" stroke-width="4" {line_style}/>'
+        )
+        for x, y in points:
+            plot.items.append(f'<circle cx="{x:.3f}" cy="{y:.3f}" r="{8 if index else 5}" '
+                              f'fill="{"#fff" if index else "#222"}" stroke="#222" stroke-width="2"/>')
+    for idx, x in enumerate(column, 1):
+        plot.text(str(idx), int(x) - 9, base + 5, 65)
+    y = plot.text(f"{x_label} · точные значения ({unit})", 32, base + 60, 736)
+    # Values are labeled on the same visual, beside their numbered point group.
+    # This avoids colliding labels when series coincide.
+    for index, caption in enumerate(xs):
+        y = plot.text(f"{index + 1}. {caption}", 32, y + 6, 736)
+        for style, (name, ys) in enumerate(series):
+            y = plot.text(f'{"○" if style else "●"} {name}: {exact(ys[index])} {unit}', 52, y, 696)
+    return plot.finish(y + 16)
+
+
+def comparison_rows(rows):
+    canvas = Canvas()
+    y = 22
+    for left, relationship, right in rows:
+        l_end = canvas.text(left, 32, y + 12, 326)
+        r_end = canvas.text(right, 435, y + 12, 326)
+        canvas.items.append(
+            f'<path d="M362 {y+30}h56m-13 -8l13 8 -13 8" stroke="#222" stroke-width="3" fill="none"/>'
+        )
+        y = max(l_end, r_end)
+        if relationship:
+            y = canvas.text(relationship, 32, y + 6, 736)
+        y += 14
+        canvas.items.append(f'<path d="M25 {y}h750" stroke="#888" stroke-width="2"/>')
+        y += 16
+    return canvas.finish(y + 8)
+
+
+def branch(spec):
+    fields(spec, COMMON | {"nodes", "edges"})
+    nodes = {}
+    for entry in sequence(spec["nodes"], 2, 8):
+        fields(entry, {"id", "label"})
+        key = identifier(entry["id"])
+        require(key not in nodes)
+        nodes[key] = label(entry["label"], 120)
+    require(len(set(nodes.values())) == len(nodes))
+    rows, seen, attached = [], set(), set()
+    for entry in sequence(spec["edges"], 1, 8):
+        fields(entry, {"from", "to", "label"})
+        a, b = identifier(entry["from"]), identifier(entry["to"])
+        relation = label(entry["label"], 100)
+        require(a in nodes and b in nodes and a != b and (a, b, relation) not in seen)
+        seen.add((a, b, relation))
+        attached.update((a, b))
+        rows.append((nodes[a], relation, nodes[b]))
+    require(attached == nodes.keys())
+    return comparison_rows(rows)
+
+
+def cards(spec):
+    fields(spec, COMMON | {"pairs"})
+    return comparison_rows([
+        (label(fields(entry, {"left", "right"})["left"], 125), "", label(entry["right"], 125))
+        for entry in sequence(spec["pairs"], 1, 6)
+    ])
+
+
+RENDERERS = {"bars": bars, "lines": lines, "branch": branch, "cards": cards}
 
 
 def render_figure(spec):
