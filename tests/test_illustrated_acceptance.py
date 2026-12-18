@@ -18,6 +18,20 @@ FIXTURE = ROOT / "tests/fixtures/illustrated/article.json"
 SVG = "{http://www.w3.org/2000/svg}"
 
 
+@pytest.fixture
+def actual_publication():
+    from unittest.mock import patch
+    # test_bot sets module-level shims on collection. Use real rendering
+    # and keep the only mocked runtime boundary at the Dropbox uploader.
+    with patch.dict(sys.modules):
+        for name in ("ebooklib", "ebooklib.epub", "dropbox_module", "epub_functions",
+                     "publish_http", "ready_epub", "illustrated_epub", "illustrated_figures"):
+            sys.modules.pop(name, None)
+        import publish_http
+        import ready_epub
+        yield publish_http, ready_epub
+
+
 def article():
     return json.loads(FIXTURE.read_text())
 
@@ -117,11 +131,11 @@ def test_B06_invalid_inputs_are_bounded_and_do_not_create_output(tmp_path, bad):
 
 
 @pytest.mark.asyncio
-async def test_B08_one_checked_upload_rejects_bad_content_and_preserves_receipt(monkeypatch):
+async def test_B08_one_checked_upload_rejects_bad_content_and_preserves_receipt(monkeypatch, actual_publication):
     from unittest.mock import AsyncMock
     from aiohttp.test_utils import make_mocked_request
-    from publish_http import create_app
-    import ready_epub
+    publish_http, ready_epub = actual_publication
+    create_app = publish_http.create_app
 
     calls = []
 
@@ -162,11 +176,11 @@ async def test_B08_one_checked_upload_rejects_bad_content_and_preserves_receipt(
 
 
 @pytest.mark.asyncio
-async def test_B08_uncertain_upload_returns_identity_and_never_retries(monkeypatch):
+async def test_B08_uncertain_upload_returns_identity_and_never_retries(monkeypatch, actual_publication):
     from unittest.mock import AsyncMock
     from aiohttp.test_utils import make_mocked_request
-    from publish_http import create_app
-    import ready_epub
+    publish_http, ready_epub = actual_publication
+    create_app = publish_http.create_app
 
     calls = []
 
