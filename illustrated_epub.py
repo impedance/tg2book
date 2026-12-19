@@ -1,9 +1,11 @@
 """Offline compiler for complete Markdown articles with optional local figures."""
 import argparse
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from io import BytesIO
 import json
+import math
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
@@ -18,7 +20,7 @@ from offline_content import OfflineContentError
 from ready_epub import validate_offline_epub
 
 FORMAT = 1
-COMPILER = "pb970-illustrated/1"
+COMPILER = "pb970-illustrated/1.1"
 LIMIT = 256 * 1024
 MARKER = re.compile(r"\{\{figure:([a-z][a-z0-9-]{0,30})\}\}\Z")
 FIXED_TIME = datetime(2000, 1, 1)
@@ -31,11 +33,20 @@ def strict_object(pairs):
     return result
 
 
+def precise_float(spelling):
+    # Reject precision loss rather than printing a value different from the source.
+    require(len(spelling) <= 80)
+    value = float(spelling)
+    require(math.isfinite(value) and Decimal(spelling) == Decimal(str(value)))
+    return value
+
+
 def decode(raw):
     require(0 < len(raw) < LIMIT)
     try:
-        payload = json.loads(raw.decode("utf-8"), object_pairs_hook=strict_object)
-    except (ValueError, RecursionError):
+        payload = json.loads(raw.decode("utf-8"), object_pairs_hook=strict_object,
+                             parse_float=precise_float)
+    except (ValueError, RecursionError, InvalidOperation):
         raise IllustratedError() from None
     return payload
 
@@ -46,7 +57,7 @@ def content_layout(title, markdown, figures):
     # Only an unindented, exact, top-level Markdown paragraph is a placeholder.
     # This avoids interpreting code, inline examples or escaped markers.
     normalized = markdown.replace("\r\n", "\n").replace("\r", "\n")
-    lines = normalized.splitlines(keepends=True)
+    lines = normalized.split("\n")
     found = {}
     sentinels = {}
     for token in MARKDOWN.parse(normalized):
@@ -55,7 +66,7 @@ def content_layout(title, markdown, figures):
         start, stop = token.map
         if stop - start != 1:
             continue
-        source = lines[start].rstrip("\n")
+        source = lines[start]
         if not source.startswith("{{figure:"):
             continue
         match = MARKER.fullmatch(source)
@@ -66,11 +77,11 @@ def content_layout(title, markdown, figures):
         require(sentinel not in normalized)
         found[key] = sentinel
         sentinels[sentinel] = figures[key]
-        lines[start] = sentinel + "\n"
+        lines[start] = sentinel
 
     require(found.keys() == figures.keys())
     try:
-        markup = render_markdown("".join(lines))
+        markup = render_markdown("\n".join(lines))
     except OfflineContentError:
         raise IllustratedError("offline_content_required") from None
     soup = BeautifulSoup(markup, "html.parser")

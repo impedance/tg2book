@@ -24,7 +24,7 @@ def actual_publication():
     # test_bot sets module-level shims on collection. Use real rendering
     # and keep the only mocked runtime boundary at the Dropbox uploader.
     with patch.dict(sys.modules):
-        for name in ("ebooklib", "ebooklib.epub", "dropbox_module", "epub_functions",
+        for name in ("ebooklib", "ebooklib.epub", "dropbox", "dropbox_module", "epub_functions",
                      "publish_http", "ready_epub", "illustrated_epub", "illustrated_figures"):
             sys.modules.pop(name, None)
         import publish_http
@@ -235,13 +235,7 @@ def test_B04_dense_plate_fails_without_writing_epub(tmp_path):
 
 
 def test_B03_quantitative_x_is_proportional_and_explicit(tmp_path):
-    spec = article()
-    line = spec["figures"][1]
-    line["x"] = ["Начало", "Первый замер", "Последний замер"]
-    line["x_values"] = [0, 1, 100]
-    line["x_label"] = "Время, минуты"
-    for series in line["series"]:
-        series["values"].append(series["values"][0])
+    spec = json.loads(FIXTURE.with_name("numeric-x.json").read_text())
     result, receipt, book = run(tmp_path, spec)
     assert result.returncode == 0, receipt
     with zipfile.ZipFile(book) as archive:
