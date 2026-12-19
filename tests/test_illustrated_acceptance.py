@@ -280,7 +280,7 @@ def test_B05_unicode_separator_does_not_shift_markdown_line_map(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [503, 429, "lost_response"])
+@pytest.mark.parametrize("failure", [503, 429, 307, "lost_response"])
 async def test_B08_counts_actual_sdk_upload_attempts(monkeypatch, actual_publication, failure):
     from unittest.mock import AsyncMock
     import runpy
@@ -294,14 +294,18 @@ async def test_B08_counts_actual_sdk_upload_attempts(monkeypatch, actual_publica
 
     def send(self, request, **kwargs):
         calls.append(request)
-        assert request.method == "POST" and request.url.endswith("/2/files/upload")
+        assert request.method == "POST" and "/2/files/upload" in request.url
         if failure == "lost_response" or len(calls) > 1:
             raise requests.ConnectionError("synthetic disconnected response")
         response = requests.Response()
         response.status_code = failure
         response.url = request.url
         response.request = request
-        response.headers = {"Content-Type": "application/json", "Retry-After": "0"}
+        response.headers = requests.structures.CaseInsensitiveDict({
+            "Content-Type": "application/json", "Retry-After": "0",
+        })
+        if failure == 307:
+            response.headers["Location"] = request.url + "?redirect=yes"
         response._content = (b'{"error":{"reason":{".tag":"too_many_requests"},'
                              b'"retry_after":1},"error_summary":"too_many_requests/"}'
                              if failure == 429 else b"offline 503")
@@ -322,7 +326,7 @@ async def test_B08_counts_actual_sdk_upload_attempts(monkeypatch, actual_publica
                 code = exc.code
         return subprocess.CompletedProcess(command, code, stdout.getvalue().encode(), stderr.getvalue().encode())
 
-    monkeypatch.setattr(requests.sessions.Session, "send", send)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
     monkeypatch.setattr(dropbox.dropbox_client.time, "sleep", lambda _: None)
     monkeypatch.setattr(dropbox_module, "refresh_access_token", lambda *, timeout: "fake-local-token")
     monkeypatch.setattr(dropbox_module.subprocess, "run", fake_child)
