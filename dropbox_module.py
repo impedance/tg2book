@@ -37,13 +37,17 @@ def refresh_access_token(*, timeout=None):
 
 DROPBOX_FOLDER = "/Apps/Dropbox PocketBook/from-bot/"
 
-def upload_to_dropbox(file_path, custom_filename=None, *, confirmed=False, verified_sha256=None):
+def upload_to_dropbox(file_path, custom_filename=None, *, confirmed=False,
+                      verified_sha256=None, single_attempt=False):
     """Uploads a file to Dropbox."""
+    if single_attempt and not (confirmed and verified_sha256):
+        raise ValueError("single_attempt requires a verified upload")
     if confirmed:
         filename = custom_filename or os.path.basename(file_path)
         if verified_sha256 is None:
             return _upload_confirmed(file_path, filename)
-        return _upload_confirmed(file_path, filename, verified_sha256=verified_sha256)
+        return _upload_confirmed(file_path, filename, verified_sha256=verified_sha256,
+                                 single_attempt=single_attempt)
     try:
         logging.info(f"Начинаем загрузку файла: {file_path}")
         
@@ -119,7 +123,7 @@ def upload_to_dropbox(file_path, custom_filename=None, *, confirmed=False, verif
         logging.error(f"Error uploading to Dropbox: {e}")
         return False
 
-def _upload_confirmed(file_path, filename, *, verified_sha256=None):
+def _upload_confirmed(file_path, filename, *, verified_sha256=None, single_attempt=False):
     """Use the existing loader and require both exit success and upload confirmation."""
     if not os.path.isfile(file_path):
         return False
@@ -131,6 +135,8 @@ def _upload_confirmed(file_path, filename, *, verified_sha256=None):
                    file_path, DROPBOX_FOLDER + filename]
         if verified_sha256 is not None:
             command.extend(["--verified-sha256", verified_sha256])
+        if single_attempt:
+            command.append("--single-attempt")
         result = subprocess.run(
             command,
             env={**os.environ, "TG2BOOK_LOADER_ACCESS_TOKEN": access_token},

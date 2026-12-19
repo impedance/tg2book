@@ -304,7 +304,7 @@ def publish_illustrated(payload):
                  "bytes": len(data), "filename": f"tg2book-ready-{digest}.epub"}
     try:
         # Use the same byte-preserving, content-addressed, verified upload.
-        status, result = publish_ready_epub(data, digest)
+        status, result = publish_ready_epub(data, digest, single_attempt=True)
     except Exception:
         logging.error("Illustrated EPUB upload outcome could not be confirmed")
         return 502, uncertain

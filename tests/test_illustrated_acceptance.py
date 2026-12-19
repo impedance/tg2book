@@ -139,7 +139,8 @@ async def test_B08_one_checked_upload_rejects_bad_content_and_preserves_receipt(
 
     calls = []
 
-    def upload(path, name, *, confirmed, verified_sha256):
+    def upload(path, name, *, confirmed, verified_sha256, single_attempt):
+        assert single_attempt
         data = Path(path).read_bytes()
         validate_offline_epub(data)
         assert confirmed and hashlib.sha256(data).hexdigest() == verified_sha256
@@ -184,7 +185,8 @@ async def test_B08_uncertain_upload_returns_identity_and_never_retries(monkeypat
 
     calls = []
 
-    def upload(path, name, *, confirmed, verified_sha256):
+    def upload(path, name, *, confirmed, verified_sha256, single_attempt):
+        assert single_attempt
         calls.append((name, verified_sha256))
         return False
 
