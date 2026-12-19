@@ -9,6 +9,21 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+class SingleAttemptSession(requests.Session):
+    """Allow at most one HTTP transmission per illustrated uploader invocation."""
+
+    def __init__(self):
+        super().__init__()
+        self.sent = False
+
+    def send(self, request, **kwargs):
+        if self.sent:
+            raise requests.ConnectionError("Repeat illustrated upload suppressed")
+        self.sent = True
+        kwargs["allow_redirects"] = False
+        return super().send(request, **kwargs)
+
+
 def upload_verified(dbx, data, path, digest):
     if sha256(data).hexdigest() != digest:
         return False
@@ -65,10 +80,9 @@ def upload_file(local_path, dropbox_path, access_token, *, verified_sha256=None,
             if single_attempt:
                 if verified_sha256 is None:
                     return False
-                # requests defaults to zero adapter retries; disallow redirects and
-                # turn off the SDK's independent 5xx and 429 replay loops.
-                with requests.Session() as session:
-                    session.max_redirects = 0
+                # requests defaults to zero adapter retries; the session also
+                # rejects redirects and the SDK's expired-token resend.
+                with SingleAttemptSession() as session:
                     dbx = dropbox.Dropbox(access_token, session=session,
                                           max_retries_on_error=0, max_retries_on_rate_limit=0)
                     return upload_verified(dbx, file_content, dropbox_path, verified_sha256)
