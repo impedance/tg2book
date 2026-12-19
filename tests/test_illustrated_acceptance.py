@@ -230,3 +230,140 @@ def test_B04_dense_plate_fails_without_writing_epub(tmp_path):
     result, receipt, path = run(tmp_path, spec)
     assert result.returncode == 2 and receipt["status"] == "layout_failed"
     assert not path.exists()
+
+
+def test_B03_quantitative_x_is_proportional_and_explicit(tmp_path):
+    spec = article()
+    line = spec["figures"][1]
+    line["x"] = ["Начало", "Первый замер", "Последний замер"]
+    line["x_values"] = [0, 1, 100]
+    line["x_label"] = "Время, минуты"
+    for series in line["series"]:
+        series["values"].append(series["values"][0])
+    result, receipt, book = run(tmp_path, spec)
+    assert result.returncode == 0, receipt
+    with zipfile.ZipFile(book) as archive:
+        svg = etree.fromstring(archive.read("EPUB/fig-line.svg"))
+    xs = [float(node.attrib["cx"]) for node in list(svg.iter(SVG + "circle"))[:3]]
+    assert (xs[1] - xs[0]) / (xs[2] - xs[0]) == pytest.approx(0.01)
+    assert "100" in " ".join(svg.itertext())
+
+
+def test_B03_ordinal_x_does_not_claim_quantitative_distances(tmp_path):
+    result, receipt, book = run(tmp_path, article())
+    assert result.returncode == 0, receipt
+    with zipfile.ZipFile(book) as archive:
+        svg = etree.fromstring(archive.read("EPUB/fig-line.svg"))
+    assert "порядковая шкала" in " ".join(svg.itertext()).lower()
+
+
+def test_B04_neutral_peers_and_directed_branches_are_distinct(tmp_path):
+    result, receipt, book = run(tmp_path, article())
+    assert result.returncode == 0, receipt
+    with zipfile.ZipFile(book) as archive:
+        figures = {v["kind"]: etree.fromstring(archive.read(f'EPUB/fig-{v["id"]}.svg'))
+                   for v in article()["figures"] if v["kind"] in {"cards", "branch"}}
+    def has_arrow(svg):
+        return any("l13 8 -13 8" in node.get("d", "") for node in svg.iter(SVG + "path"))
+    assert has_arrow(figures["branch"])
+    assert not has_arrow(figures["cards"])
+
+
+def test_B05_unicode_separator_does_not_shift_markdown_line_map(tmp_path):
+    spec = article()
+    spec["markdown"] = "Первая фраза.\u2028Вторая фраза.\n\n" + spec["markdown"]
+    result, receipt, book = run(tmp_path, spec)
+    assert result.returncode == 0, receipt
+    with zipfile.ZipFile(book) as archive:
+        prose = archive.read("EPUB/chapter-1.xhtml").decode()
+    assert "Первая фраза." in prose and "Вторая фраза." in prose
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [503, 429, "lost_response"])
+async def test_B08_counts_actual_sdk_upload_attempts(monkeypatch, actual_publication, failure):
+    from unittest.mock import AsyncMock
+    import runpy
+    from aiohttp.test_utils import make_mocked_request
+    import dropbox.dropbox_client
+    import requests
+
+    publish_http, ready_epub = actual_publication
+    import dropbox_module
+    calls = []
+
+    def send(self, request, **kwargs):
+        calls.append(request)
+        assert request.method == "POST" and request.url.endswith("/2/files/upload")
+        if failure == "lost_response" or len(calls) > 1:
+            raise requests.ConnectionError("synthetic disconnected response")
+        response = requests.Response()
+        response.status_code = failure
+        response.url = request.url
+        response.request = request
+        response.headers = {"Content-Type": "application/json", "Retry-After": "0"}
+        response._content = (b'{"error":{"reason":{".tag":"too_many_requests"},'
+                             b'"retry_after":1},"error_summary":"too_many_requests/"}'
+                             if failure == 429 else b"offline 503")
+        return response
+
+    def fake_child(command, *, env, capture_output, timeout):
+        # Exercise the actual CLI, SDK and HTTP preparation, without a network or child process.
+        monkeypatch.setenv("TG2BOOK_LOADER_ACCESS_TOKEN", env["TG2BOOK_LOADER_ACCESS_TOKEN"])
+        monkeypatch.setattr(sys, "argv", command[1:])
+        from contextlib import redirect_stdout, redirect_stderr
+        from io import StringIO
+        stdout, stderr = StringIO(), StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            try:
+                runpy.run_path(command[1], run_name="__main__")
+                code = 0
+            except SystemExit as exc:
+                code = exc.code
+        return subprocess.CompletedProcess(command, code, stdout.getvalue().encode(), stderr.getvalue().encode())
+
+    monkeypatch.setattr(requests.sessions.Session, "send", send)
+    monkeypatch.setattr(dropbox.dropbox_client.time, "sleep", lambda _: None)
+    monkeypatch.setattr(dropbox_module, "refresh_access_token", lambda *, timeout: "fake-local-token")
+    monkeypatch.setattr(dropbox_module.subprocess, "run", fake_child)
+    app = publish_http.create_app("local-test")
+    async def post(payload):
+        request = make_mocked_request(
+            "POST", "/internal/publish-illustrated", app=app,
+            headers={"Authorization": "Bearer local-test", "Content-Type": "application/json"},
+        )
+        match = await app.router.resolve(request)
+        request.read = AsyncMock(return_value=json.dumps(payload).encode())
+        return await match.handler(request)
+
+    bad = article()
+    bad["figures"][0]["values"][0]["value"] = -1
+    assert (await post(bad)).status == 400
+    assert calls == []
+    answer = await post(article())
+    receipt = json.loads(answer.body)
+    assert answer.status == 502 and receipt["status"] == "upload_unconfirmed"
+    assert len(calls) == 1
+    assert receipt["sha256"] == hashlib.sha256(calls[0].body).hexdigest()
+    assert receipt["bytes"] == len(calls[0].body)
+    assert receipt["filename"].endswith(receipt["sha256"] + ".epub")
+
+
+def test_B06_numeric_precision_cannot_be_silently_discarded(tmp_path):
+    payload = json.dumps(article()).replace('"value": 20', '"value": 0.1234567890123456789', 1)
+    source = tmp_path / "input.json"
+    source.write_text(payload)
+    output = tmp_path / "result.epub"
+    result = subprocess.run([sys.executable, "-m", "illustrated_epub", str(source), str(output)],
+                            cwd=ROOT, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 2 and json.loads(result.stdout)["status"] == "invalid_request"
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("x", [[0, 0], [1, 0], [0, 1, 100], [None, 1], [0, 10**13]])
+def test_B06_ambiguous_quantitative_x_is_rejected(tmp_path, x):
+    spec = article()
+    spec["figures"][1]["x_values"] = x
+    result, receipt, book = run(tmp_path, spec)
+    assert result.returncode == 2 and receipt["status"] == "invalid_request"
+    assert not book.exists()
