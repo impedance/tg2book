@@ -282,7 +282,7 @@ def test_B05_unicode_separator_does_not_shift_markdown_line_map(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [503, 429, 307, "lost_response"])
+@pytest.mark.parametrize("failure", [503, 429, 307, 401, "lost_response"])
 async def test_B08_counts_actual_sdk_upload_attempts(monkeypatch, actual_publication, failure):
     from unittest.mock import AsyncMock
     import runpy
@@ -310,7 +310,9 @@ async def test_B08_counts_actual_sdk_upload_attempts(monkeypatch, actual_publica
             response.headers["Location"] = request.url + "?redirect=yes"
         response._content = (b'{"error":{"reason":{".tag":"too_many_requests"},'
                              b'"retry_after":1},"error_summary":"too_many_requests/"}'
-                             if failure == 429 else b"offline 503")
+                             if failure == 429 else b"offline failure")
+        if failure == 401:
+            response._content = b'{"error":{".tag":"expired_access_token"}}'
         return response
 
     def fake_child(command, *, env, capture_output, timeout):
