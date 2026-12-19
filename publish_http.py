@@ -295,6 +295,24 @@ def publish(title, markdown, request_id):
     return 200, {"status": "uploaded", "filename": filename, "bytes": size}
 
 
+def publish_illustrated(payload):
+    from illustrated_epub import compile_article
+
+    data, proof = compile_article(payload)
+    digest = proof["sha256"]
+    uncertain = {"status": "upload_unconfirmed", "sha256": digest,
+                 "bytes": len(data), "filename": f"tg2book-ready-{digest}.epub"}
+    try:
+        # Use the same byte-preserving, content-addressed, verified upload.
+        status, result = publish_ready_epub(data, digest, single_attempt=True)
+    except Exception:
+        logging.error("Illustrated EPUB upload outcome could not be confirmed")
+        return 502, uncertain
+    if status != 200 or result != dict(uncertain, status="uploaded"):
+        return 502, uncertain
+    return status, result
+
+
 def valid_xml_text(value):
     return not re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]", value)
 
@@ -331,6 +349,25 @@ def create_app(token):
                     logging.error("Internal ready EPUB publication failed")
                     status, result = 500, {"status": "publication_failed"}
                 return web.json_response(result, status=status)
+            if request.path == "/internal/publish-illustrated":
+                from illustrated_epub import IllustratedError, decode
+                try:
+                    async with asyncio.timeout(5):
+                        raw = await request.read()
+                    if len(raw) >= MAX_BODY:
+                        return web.json_response({"status": "payload_too_large"}, status=413)
+                    payload = decode(raw)
+                    status, result = await asyncio.to_thread(publish_illustrated, payload)
+                except web.HTTPRequestEntityTooLarge:
+                    return web.json_response({"status": "payload_too_large"}, status=413)
+                except TimeoutError:
+                    return web.json_response({"status": "request_timeout"}, status=408)
+                except IllustratedError as exc:
+                    return web.json_response({"status": exc.stage}, status=400)
+                except Exception:
+                    logging.error("Internal illustrated EPUB publication failed")
+                    return web.json_response({"status": "publication_failed"}, status=500)
+                return web.json_response(result, status=status)
             try:
                 async with asyncio.timeout(5):
                     payload = json.loads((await request.read()).decode("utf-8"))
@@ -358,6 +395,7 @@ def create_app(token):
     app = web.Application(client_max_size=MAX_BODY, handler_args={"auto_decompress": False})
     app.router.add_post("/internal/publish", handle)
     app.router.add_post("/internal/publish-epub", handle)
+    app.router.add_post("/internal/publish-illustrated", handle)
     return app
 
 

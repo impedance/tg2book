@@ -2,11 +2,27 @@
 from hashlib import sha256
 
 import dropbox
+import requests
 import sys
 import os
 from dotenv import load_dotenv
 
 load_dotenv()
+
+class SingleAttemptSession(requests.Session):
+    """Allow at most one HTTP transmission per illustrated uploader invocation."""
+
+    def __init__(self):
+        super().__init__()
+        self.sent = False
+
+    def send(self, request, **kwargs):
+        if self.sent:
+            raise requests.ConnectionError("Repeat illustrated upload suppressed")
+        self.sent = True
+        kwargs["allow_redirects"] = False
+        return super().send(request, **kwargs)
+
 
 def upload_verified(dbx, data, path, digest):
     if sha256(data).hexdigest() != digest:
@@ -27,14 +43,14 @@ def upload_verified(dbx, data, path, digest):
             and metadata.content_hash == content_hash)
 
 
-def upload_file(local_path, dropbox_path, access_token, *, verified_sha256=None):
+def upload_file(local_path, dropbox_path, access_token, *, verified_sha256=None,
+                single_attempt=False):
     """
     Загружает файл в ЛЮБУЮ папку Dropbox
     Пример пути: "/Work/Project/docs/file.txt"
     """
     try:
         print(f"[LOADER] Инициализация Dropbox клиента...")
-        dbx = dropbox.Dropbox(access_token)
         
         print(f"[LOADER] Локальный файл: {local_path}")
         print(f"[LOADER] Исходный путь Dropbox: {dropbox_path}")
@@ -61,6 +77,16 @@ def upload_file(local_path, dropbox_path, access_token, *, verified_sha256=None)
             file_content = f.read()
             print(f"[LOADER] Файл прочитан, размер: {len(file_content)} байт")
             
+            if single_attempt:
+                if verified_sha256 is None:
+                    return False
+                # requests defaults to zero adapter retries; the session also
+                # rejects redirects and the SDK's expired-token resend.
+                with SingleAttemptSession() as session:
+                    dbx = dropbox.Dropbox(access_token, session=session,
+                                          max_retries_on_error=0, max_retries_on_rate_limit=0)
+                    return upload_verified(dbx, file_content, dropbox_path, verified_sha256)
+            dbx = dropbox.Dropbox(access_token)
             if verified_sha256 is not None:
                 return upload_verified(dbx, file_content, dropbox_path, verified_sha256)
             result = dbx.files_upload(
@@ -98,6 +124,7 @@ def main():
     parser.add_argument("dropbox_path", help="Полный путь в Dropbox")
     parser.add_argument("--access-token", help="Доступный токен Dropbox")
     parser.add_argument("--verified-sha256")
+    parser.add_argument("--single-attempt", action="store_true")
     args = parser.parse_args()
 
     access_token = args.access_token or os.getenv("TG2BOOK_LOADER_ACCESS_TOKEN")
@@ -109,7 +136,7 @@ def main():
     print(f"[LOADER] dropbox_path: {args.dropbox_path}")
 
     success = upload_file(args.local_path, args.dropbox_path, access_token,
-                          verified_sha256=args.verified_sha256)
+                          verified_sha256=args.verified_sha256, single_attempt=args.single_attempt)
     if success:
         print(f"[LOADER] Успешно завершено!")
     else:

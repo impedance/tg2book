@@ -89,7 +89,7 @@ def validate_epub(data):
             raise ValueError("EPUB CRC mismatch")
 
 
-def publish_ready_epub(data, digest):
+def publish_ready_epub(data, digest, *, single_attempt=False):
     if sha256(data).hexdigest() != digest:
         return 400, {"status": "checksum_mismatch"}
     try:
@@ -102,7 +102,8 @@ def publish_ready_epub(data, digest):
     with TemporaryDirectory(prefix="tg2book-ready-") as directory:
         path = Path(directory) / filename
         path.write_bytes(data)
-        if not upload_to_dropbox(str(path), filename, confirmed=True, verified_sha256=digest):
+        options = {"single_attempt": True} if single_attempt else {}
+        if not upload_to_dropbox(str(path), filename, confirmed=True, verified_sha256=digest, **options):
             return 502, {"status": "upload_failed"}
     return 200, {"status": "uploaded", "filename": filename, "bytes": len(data), "sha256": digest}
 
