@@ -15,7 +15,8 @@ import publish_http
 import ready_epub
 
 
-def make_epub(extra_path=None, *, duplicate_package=False):
+def make_epub(extra_path=None, *, duplicate_package=False, title="Fixture",
+              identifier="urn:fixture-book"):
     stream = BytesIO()
     resources = {
         "chapter.xhtml": ("application/xhtml+xml", b"""<html xmlns="http://www.w3.org/1999/xhtml">
@@ -41,7 +42,9 @@ def make_epub(extra_path=None, *, duplicate_package=False):
         z.writestr("META-INF/container.xml", f"""<container xmlns="{ready_epub.CONTAINER[1:-1]}">
             <rootfiles>{rootfile}</rootfiles></container>""")
         z.writestr("Book/content.opf", f"""<package xmlns="{ready_epub.OPF[1:-1]}">
-            <metadata/><manifest>{manifest}</manifest><spine><itemref idref="item0"/></spine></package>""")
+            <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <dc:identifier>{identifier}</dc:identifier><dc:title>{title}</dc:title>
+            </metadata><manifest>{manifest}</manifest><spine><itemref idref="item0"/></spine></package>""")
         for name, (_, data) in resources.items():
             z.writestr("Book/" + name, data)
         if extra_path:
@@ -84,6 +87,38 @@ async def test_ready_epub_endpoint_preserves_bytes_and_checks_input(monkeypatch)
     assert len(calls) == 2 and not any(path.exists() for path in calls)
 
 
+@pytest.mark.asyncio
+async def test_ready_epub_human_names_use_opf_title(monkeypatch):
+    book = make_epub(title="Моя книга", identifier="urn:my-book")
+    digest = sha256(book).hexdigest()
+    calls = []
+
+    def upload_publication(path, legacy_name, *, title, identifier=None,
+                           verified_sha256=None):
+        assert Path(path).read_bytes() == book
+        assert legacy_name == f"tg2book-ready-{digest}.epub"
+        assert verified_sha256 == digest
+        # The arbitrary OPF dc:identifier must not become the identity.
+        assert identifier is None
+        calls.append((title, identifier))
+        return "2026-01-02 — Моя книга.epub", len(book)
+
+    monkeypatch.setattr(ready_epub, "upload_publication_to_dropbox", upload_publication)
+    assert ready_epub.epub_title(book) == "Моя книга"
+    assert ready_epub.epub_identifier(book) == "urn:my-book"
+    headers = {"Authorization": "Bearer test", "Content-Type": "application/epub+zip",
+               "X-EPUB-SHA256": digest, "X-Reader-Filename-V2": "1"}
+    async with TestClient(TestServer(publish_http.create_app("test"))) as client:
+        async with client.post("/internal/publish-epub", data=book, headers=headers) as res:
+            assert res.status == 200
+            assert await res.json() == {
+                "status": "uploaded", "filename": "2026-01-02 — Моя книга.epub",
+                "bytes": len(book), "sha256": digest,
+                "title": "Моя книга", "publication_id": digest,
+            }
+    assert calls == [("Моя книга", None)]
+
+
 def test_refuse_unsafe_entry():
     with pytest.raises(ValueError):
         ready_epub.validate_epub(make_epub("../outside"))
@@ -97,6 +132,8 @@ def test_refuse_duplicate_packages():
 def test_dropbox_integrity_and_deduplication(monkeypatch):
     monkeypatch.delitem(sys.modules, "dropbox", raising=False)
     dropbox = importlib.import_module("dropbox")
+    import dropbox.files  # noqa: F401  (reimport after delitem needs the submodule bound)
+    dropbox.files = sys.modules["dropbox.files"]
     spec = importlib.util.spec_from_file_location(
         "dropbox_loader", Path(__file__).resolve().parents[1] / "dropbox-loader.py",
     )

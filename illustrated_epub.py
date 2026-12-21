@@ -176,7 +176,9 @@ def compile_article(payload):
         raise IllustratedError("offline_validation_failed") from None
     return data, {"status": "compiled", "sha256": sha256(data).hexdigest(),
                   "bytes": len(data), "figures": len(figures), "chapters": len(chapters),
-                  "preflight": "passed", "compiler": COMPILER}
+                  "preflight": "passed", "compiler": COMPILER,
+                  "title": safe_title,
+                  "identifier": f"tg2book-illustrated-{identity}"}
 
 
 def main():

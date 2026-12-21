@@ -21,8 +21,9 @@ from markdown_it import MarkdownIt
 from markdown_it.token import Token
 from markdown_it.rules_block.table import table as parse_table, escapedSplit, getLine
 
-from dropbox_module import upload_to_dropbox
+from dropbox_module import upload_publication_to_dropbox, upload_to_dropbox
 from epub_functions import create_epub
+from publication_names import today_iso
 from offline_content import (
     OfflineContentError,
     contains_external_reference,
@@ -270,7 +271,7 @@ def render_markdown(source):
     return _clean_rendered_markup(markup, report)
 
 
-def publish(title, markdown, request_id):
+def publish(title, markdown, request_id, human_names=False):
     publication_id = "tg2book-publish-" + sha256(request_id.encode("ascii")).hexdigest()
     filename = publication_id + ".epub"
     try:
@@ -290,24 +291,52 @@ def publish(title, markdown, request_id):
             logging.error("Generated EPUB failed offline validation")
             return 500, {"status": "offline_validation_failed"}
         size = len(data)
+        if human_names:
+            # The EPUB identifier is the publication identity; rebuilt ZIP
+            # bytes may differ, so resolution matches by identifier, never
+            # by content hash alone, and never overwrites another file.
+            resolved = upload_publication_to_dropbox(
+                str(path), filename, title=safe_title, identifier=publication_id)
+            if resolved is None:
+                return 502, {"status": "upload_failed"}
+            final_name, size = resolved
+            return 200, {"status": "uploaded", "filename": final_name, "bytes": size,
+                         "publication_id": publication_id, "title": safe_title}
         if not upload_to_dropbox(str(path), filename, confirmed=True):
             return 502, {"status": "upload_failed"}
     return 200, {"status": "uploaded", "filename": filename, "bytes": size}
 
 
-def publish_illustrated(payload):
+def publish_illustrated(payload, human_names=False):
     from illustrated_epub import compile_article
 
     data, proof = compile_article(payload)
     digest = proof["sha256"]
     uncertain = {"status": "upload_unconfirmed", "sha256": digest,
                  "bytes": len(data), "filename": f"tg2book-ready-{digest}.epub"}
+    if human_names:
+        # The physical name depends on collision resolution inside the
+        # loader, so an uncertain outcome must not claim a probable one.
+        uncertain = {"status": "upload_unconfirmed", "sha256": digest,
+                     "bytes": len(data),
+                     "title": proof["title"], "publication_id": proof["identifier"]}
     try:
-        # Use the same byte-preserving, content-addressed, verified upload.
-        status, result = publish_ready_epub(data, digest, single_attempt=True)
+        if human_names:
+            status, result = publish_ready_epub(
+                data, digest, human_names=True,
+                publication_title=proof["title"],
+                epub_identifier_value=proof["identifier"])
+        else:
+            # Use the same byte-preserving, content-addressed, verified upload.
+            status, result = publish_ready_epub(data, digest, single_attempt=True)
     except Exception:
         logging.error("Illustrated EPUB upload outcome could not be confirmed")
         return 502, uncertain
+    if human_names:
+        if status != 200 or result.get("status") != "uploaded" \
+                or result.get("sha256") != digest:
+            return 502, uncertain
+        return status, result
     if status != 200 or result != dict(uncertain, status="uploaded"):
         return 502, uncertain
     return status, result
@@ -322,6 +351,11 @@ def create_app(token):
     lock = asyncio.Lock()
 
     async def handle(request):
+        # Human-readable physical names are opt-in per request: only a
+        # Toolset that advertises the new receipt contract sends this
+        # header. Without it the legacy content-addressed names and upload
+        # modes are preserved exactly, so an older Toolset keeps working.
+        human_names = request.headers.get("X-Reader-Filename-V2") == "1"
         ready = request.path == "/internal/publish-epub"
         supplied = request.headers.get("Authorization", "").encode(errors="surrogateescape")
         if not compare_digest(supplied, authorization):
@@ -342,7 +376,8 @@ def create_app(token):
                 try:
                     async with asyncio.timeout(5):
                         data = await request.content.readexactly(length)
-                    status, result = await asyncio.to_thread(publish_ready_epub, data, digest)
+                    status, result = await asyncio.to_thread(
+                        publish_ready_epub, data, digest, human_names=human_names)
                 except (TimeoutError, asyncio.IncompleteReadError):
                     return web.json_response({"status": "request_timeout"}, status=408)
                 except Exception:
@@ -357,7 +392,8 @@ def create_app(token):
                     if len(raw) >= MAX_BODY:
                         return web.json_response({"status": "payload_too_large"}, status=413)
                     payload = decode(raw)
-                    status, result = await asyncio.to_thread(publish_illustrated, payload)
+                    status, result = await asyncio.to_thread(
+                        publish_illustrated, payload, human_names=human_names)
                 except web.HTTPRequestEntityTooLarge:
                     return web.json_response({"status": "payload_too_large"}, status=413)
                 except TimeoutError:
@@ -386,7 +422,8 @@ def create_app(token):
                 return web.json_response({"status": "invalid_request"}, status=400)
 
             try:
-                status, result = await asyncio.to_thread(publish, **payload)
+                status, result = await asyncio.to_thread(
+                    publish, **payload, human_names=human_names)
             except Exception:
                 logging.error("Internal EPUB publication failed")
                 status, result = 500, {"status": "publication_failed"}

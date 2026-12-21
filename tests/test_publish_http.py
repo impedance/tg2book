@@ -154,6 +154,76 @@ def test_confirmed_loader_exit(monkeypatch, publication, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_human_names_require_header_opt_in(monkeypatch, publication):
+    publish_http, _ = publication
+    calls = []
+
+    def upload_publication(path, legacy_name, *, title, identifier=None, verified_sha256=None):
+        calls.append((Path(path).name, legacy_name, title, identifier, verified_sha256))
+        assert identifier == legacy_name.removesuffix(".epub")
+        assert verified_sha256 is None
+        return "2026-01-02 — Смета 2026 условия.epub", 4321
+
+    monkeypatch.setattr(publish_http, "upload_publication_to_dropbox", upload_publication)
+    auth = {"Authorization": f"Bearer {TOKEN}", "X-Reader-Filename-V2": "1"}
+    async with TestClient(TestServer(publish_http.create_app(TOKEN))) as client:
+        response = await client.post("/internal/publish", json=PAYLOAD, headers=auth)
+        assert response.status == 200
+        result = await response.json()
+    expected_id = "tg2book-publish-" + sha256(PAYLOAD["request_id"].encode()).hexdigest()
+    assert result == {
+        "status": "uploaded",
+        "filename": "2026-01-02 — Смета 2026 условия.epub",
+        "bytes": 4321,
+        "publication_id": expected_id,
+        "title": PAYLOAD["title"],
+    }
+    assert calls == [(expected_id + ".epub", expected_id + ".epub",
+                      PAYLOAD["title"], expected_id, None)]
+
+
+def test_publication_loader_parsing_and_date(monkeypatch, publication, tmp_path):
+    _, dropbox_module = publication
+    path = tmp_path / "local.epub"
+    path.write_bytes(b"book")
+    commands = []
+    monkeypatch.setattr(dropbox_module, "refresh_access_token", lambda *, timeout: TOKEN)
+    monkeypatch.setattr(dropbox_module, "today_iso", lambda: "2026-01-02")
+
+    def run(command, *, env, capture_output, timeout):
+        commands.append(command)
+        return SimpleNamespace(
+            returncode=0,
+            stdout=("TG2BOOK_FILENAME=2026-01-02 — Смета.epub\n"
+                    "TG2BOOK_BYTES=1234\nУспешно завершено!").encode(),
+        )
+
+    monkeypatch.setattr(dropbox_module.subprocess, "run", run)
+    assert dropbox_module.upload_publication_to_dropbox(
+        str(path), "tg2book-publish-x.epub", title="-Смета",
+        identifier="tg2book-publish-x") == ("2026-01-02 — Смета.epub", 1234)
+    command = commands[0]
+    # "--flag=value" form: a title starting with "-" must not become an option.
+    assert "--publication-date=2026-01-02" in command
+    assert "--publication-title=-Смета" in command
+    assert "--epub-identifier=tg2book-publish-x" in command
+    assert "--publication-legacy-name=tg2book-publish-x.epub" in command
+    assert TOKEN not in command
+
+    def run_bad(command, *, env, capture_output, timeout):
+        return SimpleNamespace(
+            returncode=0,
+            stdout=("TG2BOOK_FILENAME=../escape.epub\n"
+                    "TG2BOOK_BYTES=1\nУспешно завершено!").encode(),
+        )
+
+    monkeypatch.setattr(dropbox_module.subprocess, "run", run_bad)
+    assert dropbox_module.upload_publication_to_dropbox(
+        str(path), "tg2book-publish-x.epub", title="Смета",
+        identifier="tg2book-publish-x") is None
+
+
+@pytest.mark.asyncio
 async def test_listener_disabled_by_default(monkeypatch, publication):
     publish_http, _ = publication
     monkeypatch.delenv("TG2BOOK_PUBLISH_ENABLED", raising=False)

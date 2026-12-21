@@ -11,6 +11,8 @@ import re
 # Configure logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
+from publication_names import bounded_title, today_iso  # noqa: E402
+
 def redact_access_token(text):
     """Redacts the access token from the given text."""
     return re.sub(r'"access_token": ".*?"', '"access_token": "..."', text)
@@ -134,7 +136,7 @@ def _upload_confirmed(file_path, filename, *, verified_sha256=None, single_attem
         command = [sys.executable, str(Path(__file__).with_name("dropbox-loader.py")),
                    file_path, DROPBOX_FOLDER + filename]
         if verified_sha256 is not None:
-            command.extend(["--verified-sha256", verified_sha256])
+            command.extend(["--verified-sha256=" + verified_sha256])
         if single_attempt:
             command.append("--single-attempt")
         result = subprocess.run(
@@ -145,6 +147,55 @@ def _upload_confirmed(file_path, filename, *, verified_sha256=None, single_attem
         return result.returncode == 0 and "Успешно завершено!".encode() in result.stdout
     except (OSError, ValueError, KeyError, requests.RequestException, subprocess.TimeoutExpired):
         return False
+
+
+def upload_publication_to_dropbox(file_path, legacy_name, *, title, identifier=None,
+                                  verified_sha256=None):
+    """Upload via the loader's publication resolver; return (filename, size).
+
+    The loader returns the truthful physical name: the existing copy's
+    name on a repeat, a collision suffix for a different publication with
+    the same title, or the new human-readable name.
+    """
+    if not os.path.isfile(file_path) or not (identifier or verified_sha256):
+        return None
+    try:
+        access_token = refresh_access_token(timeout=5)
+        if not access_token:
+            return None
+        command = [sys.executable, str(Path(__file__).with_name("dropbox-loader.py")),
+                   file_path, DROPBOX_FOLDER + legacy_name,
+                   "--publication-title=" + bounded_title(title),
+                   "--publication-date=" + today_iso(),
+                   "--publication-legacy-name=" + legacy_name]
+        if identifier:
+            command.extend(["--epub-identifier=" + identifier])
+        if verified_sha256 is not None:
+            command.extend(["--verified-sha256=" + verified_sha256])
+        result = subprocess.run(
+            command,
+            env={**os.environ, "TG2BOOK_LOADER_ACCESS_TOKEN": access_token},
+            capture_output=True, timeout=20,
+        )
+    except (OSError, ValueError, KeyError, requests.RequestException, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0 or "Успешно завершено!".encode() not in result.stdout:
+        return None
+    filename = size = None
+    for line in result.stdout.decode("utf-8", "replace").splitlines():
+        if line.startswith("TG2BOOK_FILENAME="):
+            filename = line.removeprefix("TG2BOOK_FILENAME=").strip()
+        elif line.startswith("TG2BOOK_BYTES="):
+            try:
+                size = int(line.removeprefix("TG2BOOK_BYTES=").strip())
+            except ValueError:
+                return None
+    if (not filename or "/" in filename or "\\" in filename or "\x00" in filename
+            or not filename.endswith(".epub") or len(filename.encode("utf-8")) > 255
+            or any(ord(c) < 0x20 or ord(c) == 0x7F for c in filename)
+            or size is None or size <= 0):
+        return None
+    return filename, size
 
 
 def manual_upload(file_path):

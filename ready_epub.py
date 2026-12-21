@@ -12,8 +12,9 @@ from zlib import error as ZlibError
 
 from lxml import etree
 
-from dropbox_module import upload_to_dropbox
+from dropbox_module import upload_publication_to_dropbox, upload_to_dropbox
 from offline_content import contains_external_reference
+from publication_names import bounded_title
 
 MAX_EPUB = 8 * 1024 * 1024
 MAX_PACKAGES = 32
@@ -89,7 +90,45 @@ def validate_epub(data):
             raise ValueError("EPUB CRC mismatch")
 
 
-def publish_ready_epub(data, digest, *, single_attempt=False):
+DC = "{http://purl.org/dc/elements/1.1/}"
+
+
+def _dc_first_text(data, local_name):
+    """First non-empty dc:<local_name> text, scanning at most MAX_PACKAGES."""
+    try:
+        with ZipFile(BytesIO(data)) as archive:
+            container = package_xml(archive, "META-INF/container.xml")
+            rootfiles = container.findall(f"{CONTAINER}rootfiles/{CONTAINER}rootfile")
+            for rootfile in rootfiles[:MAX_PACKAGES]:
+                package = package_xml(archive, rootfile.get("full-path", ""))
+                metadata = package.find(OPF + "metadata")
+                if metadata is None:
+                    continue
+                for element in metadata.findall(DC + local_name):
+                    text = "".join(element.itertext()).strip()
+                    if text:
+                        return text
+    except Exception:
+        return ""
+    return ""
+
+
+def epub_title(data):
+    """First dc:title of the EPUB, or '' when absent/unreadable."""
+    return _dc_first_text(data, "title")
+
+
+def epub_identifier(data):
+    """First dc:identifier of the EPUB, or None when absent/unreadable.
+
+    Only used to match Markdown publications by their generated
+    identifier; ready EPUBs are identified by content SHA-256 alone.
+    """
+    return _dc_first_text(data, "identifier") or None
+
+
+def publish_ready_epub(data, digest, *, single_attempt=False, human_names=False,
+                       publication_title=None, epub_identifier_value=None):
     if sha256(data).hexdigest() != digest:
         return 400, {"status": "checksum_mismatch"}
     try:
@@ -102,6 +141,25 @@ def publish_ready_epub(data, digest, *, single_attempt=False):
     with TemporaryDirectory(prefix="tg2book-ready-") as directory:
         path = Path(directory) / filename
         path.write_bytes(data)
+        if human_names:
+            # Never echo a multi-megabyte OPF title into the bounded receipt
+            # or the loader argv; 240 runes cover every fitting filename.
+            title = bounded_title(
+                publication_title if publication_title is not None else epub_title(data))
+            # The verified content SHA is the only identity for a ready
+            # EPUB: an arbitrary OPF dc:identifier (up to 2 MiB, routinely
+            # shared across editions) is never extracted, passed in argv,
+            # or echoed into the receipt. Illustrated compilation passes
+            # its own generated identifier explicitly.
+            resolved = upload_publication_to_dropbox(
+                str(path), filename, title=title, identifier=epub_identifier_value,
+                verified_sha256=digest)
+            if resolved is None:
+                return 502, {"status": "upload_failed"}
+            final_name, size = resolved
+            return 200, {"status": "uploaded", "filename": final_name, "bytes": size,
+                         "sha256": digest, "title": title,
+                         "publication_id": epub_identifier_value or digest}
         options = {"single_attempt": True} if single_attempt else {}
         if not upload_to_dropbox(str(path), filename, confirmed=True, verified_sha256=digest, **options):
             return 502, {"status": "upload_failed"}
