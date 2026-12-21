@@ -12,8 +12,9 @@ from zlib import error as ZlibError
 
 from lxml import etree
 
-from dropbox_module import upload_to_dropbox
+from dropbox_module import upload_publication_to_dropbox, upload_to_dropbox
 from offline_content import contains_external_reference
+from publication_names import bounded_title
 
 MAX_EPUB = 8 * 1024 * 1024
 MAX_PACKAGES = 32
@@ -89,7 +90,43 @@ def validate_epub(data):
             raise ValueError("EPUB CRC mismatch")
 
 
-def publish_ready_epub(data, digest, *, single_attempt=False):
+DC = "{http://purl.org/dc/elements/1.1/}"
+
+
+def _dc_texts(data, local_name):
+    """All dc:<local_name> texts across packages, in container order."""
+    texts = []
+    try:
+        with ZipFile(BytesIO(data)) as archive:
+            container = package_xml(archive, "META-INF/container.xml")
+            for rootfile in container.findall(f"{CONTAINER}rootfiles/{CONTAINER}rootfile"):
+                package = package_xml(archive, rootfile.get("full-path", ""))
+                metadata = package.find(OPF + "metadata")
+                if metadata is None:
+                    continue
+                for element in metadata.findall(DC + local_name):
+                    text = "".join(element.itertext()).strip()
+                    if text:
+                        texts.append(text)
+    except Exception:
+        return []
+    return texts
+
+
+def epub_title(data):
+    """First dc:title of the EPUB, or '' when absent/unreadable."""
+    texts = _dc_texts(data, "title")
+    return texts[0] if texts else ""
+
+
+def epub_identifier(data):
+    """First dc:identifier of the EPUB, or None when absent/unreadable."""
+    texts = _dc_texts(data, "identifier")
+    return texts[0] if texts else None
+
+
+def publish_ready_epub(data, digest, *, single_attempt=False, human_names=False,
+                       publication_title=None, epub_identifier_value=None):
     if sha256(data).hexdigest() != digest:
         return 400, {"status": "checksum_mismatch"}
     try:
@@ -102,6 +139,24 @@ def publish_ready_epub(data, digest, *, single_attempt=False):
     with TemporaryDirectory(prefix="tg2book-ready-") as directory:
         path = Path(directory) / filename
         path.write_bytes(data)
+        if human_names:
+            # Never echo a multi-megabyte OPF title into the bounded receipt
+            # or the loader argv; 240 runes cover every fitting filename.
+            title = bounded_title(
+                publication_title if publication_title is not None else epub_title(data))
+            identifier = (epub_identifier_value if epub_identifier_value is not None
+                          else epub_identifier(data))
+            resolved = upload_publication_to_dropbox(
+                str(path), filename, title=title, identifier=identifier,
+                verified_sha256=digest)
+            if resolved is None:
+                return 502, {"status": "upload_failed"}
+            final_name, size = resolved
+            result = {"status": "uploaded", "filename": final_name, "bytes": size,
+                      "sha256": digest, "title": title}
+            if identifier:
+                result["publication_id"] = identifier
+            return 200, result
         options = {"single_attempt": True} if single_attempt else {}
         if not upload_to_dropbox(str(path), filename, confirmed=True, verified_sha256=digest, **options):
             return 502, {"status": "upload_failed"}
