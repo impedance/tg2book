@@ -98,6 +98,8 @@ async def test_ready_epub_human_names_use_opf_title(monkeypatch):
         assert Path(path).read_bytes() == book
         assert legacy_name == f"tg2book-ready-{digest}.epub"
         assert verified_sha256 == digest
+        # The arbitrary OPF dc:identifier must not become the identity.
+        assert identifier is None
         calls.append((title, identifier))
         return "2026-01-02 — Моя книга.epub", len(book)
 
@@ -112,9 +114,9 @@ async def test_ready_epub_human_names_use_opf_title(monkeypatch):
             assert await res.json() == {
                 "status": "uploaded", "filename": "2026-01-02 — Моя книга.epub",
                 "bytes": len(book), "sha256": digest,
-                "title": "Моя книга", "publication_id": "urn:my-book",
+                "title": "Моя книга", "publication_id": digest,
             }
-    assert calls == [("Моя книга", "urn:my-book")]
+    assert calls == [("Моя книга", None)]
 
 
 def test_refuse_unsafe_entry():

@@ -93,13 +93,13 @@ def validate_epub(data):
 DC = "{http://purl.org/dc/elements/1.1/}"
 
 
-def _dc_texts(data, local_name):
-    """All dc:<local_name> texts across packages, in container order."""
-    texts = []
+def _dc_first_text(data, local_name):
+    """First non-empty dc:<local_name> text, scanning at most MAX_PACKAGES."""
     try:
         with ZipFile(BytesIO(data)) as archive:
             container = package_xml(archive, "META-INF/container.xml")
-            for rootfile in container.findall(f"{CONTAINER}rootfiles/{CONTAINER}rootfile"):
+            rootfiles = container.findall(f"{CONTAINER}rootfiles/{CONTAINER}rootfile")
+            for rootfile in rootfiles[:MAX_PACKAGES]:
                 package = package_xml(archive, rootfile.get("full-path", ""))
                 metadata = package.find(OPF + "metadata")
                 if metadata is None:
@@ -107,22 +107,24 @@ def _dc_texts(data, local_name):
                 for element in metadata.findall(DC + local_name):
                     text = "".join(element.itertext()).strip()
                     if text:
-                        texts.append(text)
+                        return text
     except Exception:
-        return []
-    return texts
+        return ""
+    return ""
 
 
 def epub_title(data):
     """First dc:title of the EPUB, or '' when absent/unreadable."""
-    texts = _dc_texts(data, "title")
-    return texts[0] if texts else ""
+    return _dc_first_text(data, "title")
 
 
 def epub_identifier(data):
-    """First dc:identifier of the EPUB, or None when absent/unreadable."""
-    texts = _dc_texts(data, "identifier")
-    return texts[0] if texts else None
+    """First dc:identifier of the EPUB, or None when absent/unreadable.
+
+    Only used to match Markdown publications by their generated
+    identifier; ready EPUBs are identified by content SHA-256 alone.
+    """
+    return _dc_first_text(data, "identifier") or None
 
 
 def publish_ready_epub(data, digest, *, single_attempt=False, human_names=False,
@@ -144,19 +146,20 @@ def publish_ready_epub(data, digest, *, single_attempt=False, human_names=False,
             # or the loader argv; 240 runes cover every fitting filename.
             title = bounded_title(
                 publication_title if publication_title is not None else epub_title(data))
-            identifier = (epub_identifier_value if epub_identifier_value is not None
-                          else epub_identifier(data))
+            # The verified content SHA is the only identity for a ready
+            # EPUB: an arbitrary OPF dc:identifier (up to 2 MiB, routinely
+            # shared across editions) is never extracted, passed in argv,
+            # or echoed into the receipt. Illustrated compilation passes
+            # its own generated identifier explicitly.
             resolved = upload_publication_to_dropbox(
-                str(path), filename, title=title, identifier=identifier,
+                str(path), filename, title=title, identifier=epub_identifier_value,
                 verified_sha256=digest)
             if resolved is None:
                 return 502, {"status": "upload_failed"}
             final_name, size = resolved
-            result = {"status": "uploaded", "filename": final_name, "bytes": size,
-                      "sha256": digest, "title": title}
-            if identifier:
-                result["publication_id"] = identifier
-            return 200, result
+            return 200, {"status": "uploaded", "filename": final_name, "bytes": size,
+                         "sha256": digest, "title": title,
+                         "publication_id": epub_identifier_value or digest}
         options = {"single_attempt": True} if single_attempt else {}
         if not upload_to_dropbox(str(path), filename, confirmed=True, verified_sha256=digest, **options):
             return 502, {"status": "upload_failed"}
